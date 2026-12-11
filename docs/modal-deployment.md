@@ -214,6 +214,6 @@ RENDER_FALLBACK_ENABLED=0
 ## 7. ملاحظات وحدود
 
 - رابط Modal يتغير بين البيئات/المساحات؛ حدّث `BASE_URL` بعد النشر.
-- يوتيوب على Modal يحتاج أحيانًا كوكيز أو `YTDLP_PROXY` كما على Render. الصورة تتضمن `yt-dlp` من `requirements.txt` وffmpeg، لكنها لا تتضمن Deno/bgutil تلقائيًا. إن ظهرت صيغ «القصص» فقط، أرسل `cookies.txt` للبوت أو اضبط `YTDLP_PROXY`.
+- يوتيوب على Modal يعمل افتراضيًا **بدون كوكيز**: صورة `Dockerfile.modal` + `modal_app.py` تثبّت أحدث `yt-dlp` و`Deno` و`wgcf` و`wireproxy` (بروكسي Cloudflare WARP SOCKS5 على `127.0.0.1:1080`) و`bgutil-pot` (خادم PO Token بلغة Rust على `127.0.0.1:4416` مع إضافة `yt-dlp` المناسبة). يُحفظ `wgcf-profile.conf` تلقائيًا في Modal Volume باسم `waqqad-warp` (أو يُمرّر عبر سر `WARP_WGCF_PROFILE_B64`). ولا يُلجأ إلى الكوكيز المخزّنة إلا كخيار أخير إذا كانت تحوي `LOGIN_INFO`.
 - حجم الحمولة إلى دالة Modal يشمل بايتات ملف الويب (حد الرفع 20MB افتراضيًا). للملفات الأكبر استخدم مسار الرابط أو ارفعها على تخزين خارجي.
 - لا تفعّل أكثر من نسخة ويب واحدة بنفس `TELEGRAM_WEBHOOK_SECRET` على خدمتين في الوقت نفسه؛ Telegram يرسل إلى ويبهوك واحد. استخدم التحويل اليدوي عند الطوارئ.

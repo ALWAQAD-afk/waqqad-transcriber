@@ -40,6 +40,14 @@ SECRET_NAMES = [
 
 PROJECT_ROOT = "/root/project"
 
+# مجلّد دائم لملف wgcf-profile.conf كي لا يُسجَّل حساب WARP جديد عند كل
+# إقلاع. يمكن بدلًا منه وضع الملف في سر Modal: WARP_WGCF_PROFILE_B64.
+WARP_DIR = "/warp"
+warp_volume = modal.Volume.from_name(
+    os.environ.get("WARP_VOLUME_NAME", "waqqad-warp"),
+    create_if_missing=True,
+)
+
 
 def _secrets() -> list[modal.Secret]:
     """أسرار Modal المطلوبة. الاسم قابل للتغيير دون تعديل الكود."""
@@ -55,6 +63,13 @@ image = (
     .pip_install(
         "modal>=1.0,<2.0",
         "fastapi[standard]>=0.115",
+    )
+    # أحدث yt-dlp (يتجاوز تثبيت requirements.txt). وإضافة bgutil القديمة
+    # (TypeScript/Deno) تتعارض مع إضافة Rust المثبّتة في Dockerfile.modal
+    # (/etc/yt-dlp/plugins)، فتُزال هنا ويُستعمل bgutil-pot عبر HTTP.
+    .run_commands(
+        "pip install -U yt-dlp yt-dlp-ejs PySocks",
+        "pip uninstall -y bgutil-ytdlp-pot-provider",
     )
     .add_local_dir(
         ".",
@@ -82,6 +97,9 @@ image = (
         "TMPDIR": "/tmp",
         "DENO_DIR": "/opt/bgutil/server/.cache/deno",
         "WAQQAD_MODAL_MODE": "1",
+        # تفعيل بروكسي WARP ومزوّد PO Token المحليين (warp_services.py).
+        "WAQQAD_WARP": "1",
+        "WARP_STATE_DIR": WARP_DIR,
     })
 )
 
@@ -150,6 +168,7 @@ def _mark_worker_failure(waqqad, job_id: str, exc: BaseException) -> None:
     timeout=6 * 60 * 60,
     cpu=2.0,
     memory=4096,
+    volumes={WARP_DIR: warp_volume},
 )
 def process_job(payload: dict[str, Any]) -> dict[str, Any]:
     """الدالة الثقيلة: تنزيل + ffmpeg + تفريغ + تنقيح + إرسال.
@@ -170,6 +189,12 @@ def process_job(payload: dict[str, Any]) -> dict[str, Any]:
     os.environ.setdefault("TMPDIR", "/tmp")
 
     import app as waqqad
+    import warp_services
+
+    # تشغيل wireproxy وbgutil-pot في الخلفية مسبقًا (آمن إن كانا يعملان).
+    # فشلهما لا يوقف المهمة؛ التنزيل يتراجع إلى المسارات الاحتياطية.
+    if str(payload.get("kind") or "") in {"bot", "url"}:
+        warp_services.ensure_services()
 
     job_id = str(payload.get("job_id") or "").strip()
     kind = str(payload.get("kind") or "").strip()

@@ -36,9 +36,9 @@ jobs:
 
       - name: Verify Python syntax
         run: |
-          python -m compileall -q app.py modal_app.py warraq.py warraq_miniapp.py \
-            refine.py job_queue.py transcripts.py url_media.py exporters.py \
-            bot_upload.py diagnostics.py db.py
+          python -m compileall -q app.py modal_app.py warp_services.py \
+            warraq.py warraq_miniapp.py refine.py job_queue.py transcripts.py \
+            url_media.py exporters.py bot_upload.py diagnostics.py db.py
 
       - name: Check Modal credentials
         env:
