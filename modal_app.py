@@ -43,6 +43,10 @@ PROJECT_ROOT = "/root/project"
 # مجلّد دائم لملف wgcf-profile.conf كي لا يُسجَّل حساب WARP جديد عند كل
 # إقلاع. يمكن بدلًا منه وضع الملف في سر Modal: WARP_WGCF_PROFILE_B64.
 WARP_DIR = "/warp"
+MODAL_WORKER_REGION = (
+    os.environ.get("MODAL_WORKER_REGION", "eu-central").strip()
+    or "eu-central"
+)
 warp_volume = modal.Volume.from_name(
     os.environ.get("WARP_VOLUME_NAME", "waqqad-warp"),
     create_if_missing=True,
@@ -168,6 +172,7 @@ def _mark_worker_failure(waqqad, job_id: str, exc: BaseException) -> None:
     timeout=6 * 60 * 60,
     cpu=2.0,
     memory=4096,
+    region=MODAL_WORKER_REGION,
     volumes={WARP_DIR: warp_volume},
 )
 def process_job(payload: dict[str, Any]) -> dict[str, Any]:

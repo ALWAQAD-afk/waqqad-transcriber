@@ -755,6 +755,33 @@ def _youtube_cookies_file(destination_dir, cookies_text=None):
     return path, True
 
 
+_PROXY_UNSET = object()
+
+
+class _PotDiagLogger:
+    """يلتقط سطور PO Token Providers من yt-dlp دون إغراق السجل برسائل debug."""
+
+    def __init__(self):
+        self.pot_lines = []
+
+    def _capture(self, msg):
+        text = str(msg or "")
+        lower = text.lower()
+        if "po token" in lower or "[pot]" in lower or "bgutil" in lower:
+            line = _redact_media_urls(text).strip()
+            if line and line not in self.pot_lines:
+                self.pot_lines.append(line)
+
+    def debug(self, msg):
+        self._capture(msg)
+
+    def warning(self, msg):
+        self._capture(msg)
+
+    def error(self, msg):
+        pass
+
+
 def _youtube_options(
     destination_dir,
     max_bytes,
@@ -766,6 +793,8 @@ def _youtube_options(
     extract_audio=True,
     warp_proxy=False,
     warp_pot=False,
+    proxy_override=_PROXY_UNSET,
+    diag_logger=None,
 ):
     options = {
         "format": "bestaudio[abr<=128]/bestaudio/best",
@@ -834,11 +863,20 @@ def _youtube_options(
             "server_home": [POT_SERVER_HOME]
         }
     # مخرج اختياري إن حجب يوتيوب عنوان الخادم نهائيًا.
-    proxy = os.environ.get("YTDLP_PROXY", "").strip()
-    if warp_proxy:
-        proxy = warp_services.SOCKS_URL
+    if proxy_override is not _PROXY_UNSET:
+        proxy = (proxy_override or "").strip()
+    else:
+        proxy = os.environ.get("YTDLP_PROXY", "").strip()
+        if warp_proxy:
+            proxy = warp_services.SOCKS_URL
     if proxy:
         options["proxy"] = proxy
+    if warp_proxy or (proxy and proxy.startswith("socks5h://")):
+        # يعادل -4 / --force-ipv4 في yt-dlp لتجنب تسرب أو حظر IPv6.
+        options["source_address"] = "0.0.0.0"
+    if diag_logger is not None:
+        options["logger"] = diag_logger
+        options["verbose"] = True
     return options
 
 
@@ -1289,9 +1327,12 @@ def _download_youtube(url, destination_dir, max_bytes, cookies_text=None):
     info = None
     last_message = ""
     last_category = "other"
+    pot_diag_logged = False
+    current_proxy = _PROXY_UNSET
+    current_warp_proxy = warp_proxy_on
 
     def attempt(clients, use_cookies, use_pot, force_pot, extract_audio=True):
-        nonlocal last_message, last_category
+        nonlocal last_message, last_category, pot_diag_logged
         label = "+".join(clients) if clients else "default"
         if use_pot:
             label += " +PO"
@@ -1302,6 +1343,7 @@ def _download_youtube(url, destination_dir, max_bytes, cookies_text=None):
         if not extract_audio:
             label += " (صوت أصلي)"
 
+        diag_logger = None if pot_diag_logged else _PotDiagLogger()
         before = _attempt_files(destination_dir)
         options = _youtube_options(
             destination_dir,
@@ -1313,8 +1355,10 @@ def _download_youtube(url, destination_dir, max_bytes, cookies_text=None):
             pot=use_pot,
             force_pot=force_pot,
             extract_audio=extract_audio,
-            warp_proxy=warp_proxy_on,
+            warp_proxy=current_warp_proxy,
             warp_pot=warp_pot,
+            proxy_override=current_proxy,
+            diag_logger=diag_logger,
         )
         try:
             with yt_dlp.YoutubeDL(options) as ydl:
@@ -1327,6 +1371,20 @@ def _download_youtube(url, destination_dir, max_bytes, cookies_text=None):
                 f"{_short_reason(e)}",
                 flush=True,
             )
+            if not pot_diag_logged:
+                pot_diag_logged = True
+                plugin_ok = warp_services.pot_plugin_layout_ok()
+                lines = diag_logger.pot_lines if diag_logger else []
+                detail = (
+                    " | ".join(lines[:6])
+                    if lines
+                    else "لم تُلتقط سطور PO Token Providers من yt-dlp"
+                )
+                print(
+                    f"[YTDLP] تشخيص PO Token "
+                    f"(plugin_layout_ok={plugin_ok}): {detail}",
+                    flush=True,
+                )
             _cleanup_attempt_files(destination_dir, before)
             return None, e
 
@@ -1342,15 +1400,33 @@ def _download_youtube(url, destination_dir, max_bytes, cookies_text=None):
             return None, None
         return result, None
 
+    backup_proxy = os.environ.get("YTDLP_PROXY", "").strip()
+    if warp_proxy_on:
+        proxy_rounds = [("WARP", warp_services.SOCKS_URL, True)]
+        if backup_proxy and backup_proxy != warp_services.SOCKS_URL:
+            proxy_rounds.append(("YTDLP_PROXY", backup_proxy, False))
+        proxy_rounds.append(("بلا بروكسي", None, False))
+    else:
+        proxy_rounds = [(
+            "YTDLP_PROXY" if backup_proxy else "مباشر",
+            backup_proxy or None,
+            False,
+        )]
+
     ffmpeg_attempt = None
     try:
-        # الجولة الثانية (إن لزم) تعيد الخطة نفسها بلا بروكسي WARP، لأن
-        # عنوان WARP قد يكون محجوبًا أو البروكسي متعطلًا.
-        for round_index in range(2 if warp_proxy_on else 1):
+        # جولات البروكسي: WARP أولًا، ثم YTDLP_PROXY الاحتياطي إن وُجد،
+        # ثم اتصال مباشر بلا بروكسي قبل إعلان الفشل النهائي.
+        for round_index, (round_name, round_proxy, round_is_warp) in enumerate(
+            proxy_rounds
+        ):
+            current_proxy = round_proxy
+            current_warp_proxy = round_is_warp
             if round_index:
-                warp_proxy_on = False
-                print("[YTDLP] استنفدت خطة WARP؛ أعيد بلا بروكسي.",
-                      flush=True)
+                print(
+                    f"[YTDLP] استنفدت الجولة السابقة؛ أعيد عبر {round_name}.",
+                    flush=True,
+                )
             for plan_item in attempts:
                 info, error = attempt(*plan_item)
                 if info is not None:
