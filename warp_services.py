@@ -29,11 +29,14 @@ SOCKS_PORT = 1080
 POT_HOST = "127.0.0.1"
 POT_PORT = 4416
 
-SOCKS_URL = f"socks5://{SOCKS_HOST}:{SOCKS_PORT}"
+# socks5h يمرّر استعلامات DNS عبر نفق WARP أيضًا لإغلاق تسرب DNS.
+SOCKS_URL = f"socks5h://{SOCKS_HOST}:{SOCKS_PORT}"
 POT_URL = f"http://{POT_HOST}:{POT_PORT}"
 
 PROFILE_NAME = "wgcf-profile.conf"
 SOCKS_SECTION = f"[Socks5]\nBindAddress = {SOCKS_HOST}:{SOCKS_PORT}\n"
+POT_PLUGIN_DIR = Path("/etc/yt-dlp/plugins/bgutil-ytdlp-pot-provider-rs")
+EXIT_IP_URL = "https://api.ipify.org"
 
 _LOCK = threading.Lock()
 _PROCESSES = {}
@@ -68,11 +71,35 @@ def _wait_port(host, port, timeout, process=None):
     return port_open(host, port)
 
 
+def strip_ipv6(profile_text):
+    """يحذف عناوين IPv6 من Address وAllowedIPs وDNS لفرض IPv4 فقط (0.0.0.0/0)."""
+    cleaned = []
+    for raw_line in (profile_text or "").splitlines():
+        match = re.match(
+            r"^(\s*(?:Address|AllowedIPs|DNS)\s*=\s*)(.+)$",
+            raw_line,
+            flags=re.IGNORECASE,
+        )
+        if not match:
+            cleaned.append(raw_line)
+            continue
+        prefix, value = match.group(1), match.group(2)
+        ipv4_items = [
+            item.strip()
+            for item in value.split(",")
+            if item.strip() and ":" not in item
+        ]
+        if ipv4_items:
+            cleaned.append(f"{prefix}{', '.join(ipv4_items)}")
+    return "\n".join(cleaned)
+
+
 def with_socks_section(profile_text):
-    """يضيف قسم [Socks5] إلى ملف wgcf (مرة واحدة، ويستبدل أي قسم سابق)."""
+    """ينقّي الملف إلى IPv4 فقط ويضيف قسم [Socks5] (مرة واحدة دون تكرار)."""
     text = re.sub(
         r"(?ms)^\[Socks5\]\s*.*?(?=^\[|\Z)", "", profile_text or ""
-    ).rstrip()
+    )
+    text = strip_ipv6(text).rstrip()
     return f"{text}\n\n{SOCKS_SECTION}"
 
 
@@ -190,6 +217,35 @@ def start_pot_server(timeout=30):
     )
 
 
+def pot_plugin_layout_ok(plugin_dir=None):
+    """يتحقق أن مجلد إضافة bgutil يحتوي yt_dlp_plugins مباشرة دون مجلد متداخل."""
+    root = Path(plugin_dir or POT_PLUGIN_DIR)
+    return (root / "yt_dlp_plugins" / "extractor").is_dir()
+
+
+def check_exit_ip(timeout=6):
+    """يفحص IP الخروج الفعلي عبر socks5h://127.0.0.1:1080 للتأكد من مرور الطلب بـ WARP."""
+    try:
+        import requests
+        response = requests.get(
+            EXIT_IP_URL,
+            proxies={"http": SOCKS_URL, "https": SOCKS_URL},
+            timeout=timeout,
+        )
+        response.raise_for_status()
+        ip = (response.text or "").strip()
+        if ip:
+            print(f"[WARP] IP الخروج عبر {SOCKS_URL}: {ip}", flush=True)
+            return ip
+    except Exception as exc:
+        print(
+            f"[WARP] تعذّر فحص IP الخروج عبر {SOCKS_URL}: "
+            f"{type(exc).__name__}: {exc}",
+            flush=True,
+        )
+    return None
+
+
 def ensure_services():
     """يضمن تشغيل الخدمتين ويعيد ``{"proxy": bool, "pot": bool}``.
 
@@ -211,5 +267,7 @@ def ensure_services():
                     f"[WARP] تعذّر تشغيل {key}: {type(e).__name__}: {e}",
                     flush=True,
                 )
+    if state["proxy"]:
+        check_exit_ip()
     print(f"[WARP] الجاهزية: {state}", flush=True)
     return state

@@ -42,4 +42,5 @@ RUN curl -fsSL -o /usr/local/bin/wgcf \
         "https://github.com/jim60105/bgutil-ytdlp-pot-provider-rs/releases/download/v${BGUTIL_POT_VERSION}/bgutil-ytdlp-pot-provider-rs.zip" \
     && unzip -q /tmp/pot-plugin.zip -d /etc/yt-dlp/plugins/bgutil-ytdlp-pot-provider-rs \
     && rm /tmp/pot-plugin.zip \
+    && test -d /etc/yt-dlp/plugins/bgutil-ytdlp-pot-provider-rs/yt_dlp_plugins/extractor \
     && wgcf --help >/dev/null && wireproxy --version && bgutil-pot --version
