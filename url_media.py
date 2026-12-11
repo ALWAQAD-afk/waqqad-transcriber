@@ -25,6 +25,8 @@ from urllib.parse import unquote, urljoin, urlparse
 
 import requests
 
+import warp_services
+
 SUPPORTED_EXTENSIONS = {
     ".aac", ".flac", ".m4a", ".mkv", ".mov",
     ".mp3", ".mp4", ".ogg", ".opus", ".wav", ".webm",
@@ -317,6 +319,9 @@ YOUTUBE_POT_CLIENTS = (
     ("tv",),
 )
 
+# أول مجموعة تُجرَّب عند توفر بروكسي WARP: بلا كوكيز، مع PO Token تلقائي.
+YOUTUBE_WARP_CLIENTS = ("tv_downgraded", "web", "mweb")
+
 # آخر محاولة دائمًا: بلا كوكيز وبأعمدة لا تحتاج JS. لا تُحذف أبدًا؛
 # هي شبكة الأمان التي تعمل حين تفشل الكوكيز أو مزوّد PO Token.
 YOUTUBE_BARE_CLIENTS = ("visionos", "android_vr", "ios", "tv_samsung")
@@ -453,6 +458,13 @@ def pot_provider_state(force=False):
         )
         if now - _POT_STATE_CACHE["checked_at"] < ttl:
             return cached
+
+    if warp_services.warp_enabled() and warp_services.port_open(
+        warp_services.POT_HOST, warp_services.POT_PORT
+    ):
+        value = "جاهز ✅ (bgutil-pot HTTP)"
+        _store_pot_state(value, True)
+        return value
 
     issue = _pot_quick_issue()
     if issue:
@@ -752,6 +764,8 @@ def _youtube_options(
     pot=False,
     force_pot=False,
     extract_audio=True,
+    warp_proxy=False,
+    warp_pot=False,
 ):
     options = {
         "format": "bestaudio[abr<=128]/bestaudio/best",
@@ -806,7 +820,13 @@ def _youtube_options(
     deno_path = shutil.which("deno")
     if deno_path:
         options["js_runtimes"] = {"deno": {"path": deno_path}}
-    if pot:
+    if pot and warp_pot:
+        # مزوّد bgutil-pot المحلي (HTTP) بلا Node.js.
+        options.setdefault("extractor_args", {})
+        options["extractor_args"]["youtubepot-bgutilhttp"] = {
+            "base_url": [warp_services.POT_URL]
+        }
+    elif pot:
         # يطلب من إضافة bgutil توليد التوكن عبر سكربت Deno الجاهز.
         _relax_pot_timeouts()
         options.setdefault("extractor_args", {})
@@ -815,6 +835,8 @@ def _youtube_options(
         }
     # مخرج اختياري إن حجب يوتيوب عنوان الخادم نهائيًا.
     proxy = os.environ.get("YTDLP_PROXY", "").strip()
+    if warp_proxy:
+        proxy = warp_services.SOCKS_URL
     if proxy:
         options["proxy"] = proxy
     return options
@@ -1145,7 +1167,8 @@ def _cleanup_attempt_files(destination_dir, before):
             pass
 
 
-def _youtube_attempt_plan(cookies_file, cookies_auth, pot_ready):
+def _youtube_attempt_plan(cookies_file, cookies_auth, pot_ready,
+                          warp=False):
     """يبني خطة محاولات مرتّبة بلا تكرار وبلا عملاء غير مدعومين."""
     attempts = []
     seen = set()
@@ -1165,6 +1188,11 @@ def _youtube_attempt_plan(cookies_file, cookies_auth, pot_ready):
             return
         seen.add(key)
         attempts.append((clients, use_cookies, use_pot, force_pot))
+
+    # 0) المسار الافتراضي مع WARP: بلا كوكيز، عملاء tv_downgraded/web/mweb
+    #    مع PO Token تلقائي من bgutil-pot المحلي.
+    if warp:
+        add(YOUTUBE_WARP_CLIENTS, None, use_pot=pot_ready)
 
     # 1) عملاء لا تحتاج حسابًا ولا JavaScript: الأثبت من عنوان الخادم.
     add(YOUTUBE_JS_FREE_CLIENTS, None)
@@ -1200,7 +1228,8 @@ def _youtube_attempt_plan(cookies_file, cookies_auth, pot_ready):
                 )
 
     # 4) محاولة بالكوكيز حتى لو كانت غير موثّقة؛ قد تفيد جلسة ويب سليمة.
-    if cookies_file:
+    #    مع WARP لا نستعمل إلا الكوكيز الموثّقة (LOGIN_INFO) أعلاه.
+    if cookies_file and not warp:
         add(None, cookies_file)
 
     # 5) شبكة الأمان: بلا كوكيز دائمًا، حتى لو جاءت من متغيّر بيئة.
@@ -1233,15 +1262,30 @@ def _download_youtube(url, destination_dir, max_bytes, cookies_text=None):
             flush=True,
         )
 
-    pot_state = pot_provider_state()
+    # فحص سريع لمنفذي SOCKS5 (1080) وPO Token (4416) قبل التنزيل، مع إعادة
+    # تشغيل ما سقط منهما. إن لم يعملا نتراجع للمسار القديم.
+    warp_state = warp_services.ensure_services()
+    warp_proxy_on = bool(warp_state["proxy"])
+    warp_pot = bool(warp_state["pot"])
+    if warp_services.warp_enabled():
+        pot_state = (
+            "جاهز ✅ (bgutil-pot HTTP)" if warp_pot
+            else pot_provider_state()
+        )
+    else:
+        pot_state = pot_provider_state()
     pot_ready = pot_state.startswith("جاهز")
     print(
         f"[YTDLP] إعداد يوتيوب: yt-dlp {version}؛ "
-        f"EJS: {ejs_solver_state()}؛ PO: {pot_state}",
+        f"EJS: {ejs_solver_state()}؛ PO: {pot_state}؛ "
+        f"WARP: {'on' if warp_proxy_on else 'off'}",
         flush=True,
     )
 
-    attempts = _youtube_attempt_plan(cookies_file, cookies_auth, pot_ready)
+    warp_mode = warp_proxy_on or warp_pot
+    attempts = _youtube_attempt_plan(
+        cookies_file, cookies_auth, pot_ready, warp=warp_mode
+    )
     info = None
     last_message = ""
     last_category = "other"
@@ -1269,6 +1313,8 @@ def _download_youtube(url, destination_dir, max_bytes, cookies_text=None):
             pot=use_pot,
             force_pot=force_pot,
             extract_audio=extract_audio,
+            warp_proxy=warp_proxy_on,
+            warp_pot=warp_pot,
         )
         try:
             with yt_dlp.YoutubeDL(options) as ydl:
@@ -1298,17 +1344,26 @@ def _download_youtube(url, destination_dir, max_bytes, cookies_text=None):
 
     ffmpeg_attempt = None
     try:
-        for plan_item in attempts:
-            info, error = attempt(*plan_item)
-            if info is not None:
-                break
-            # أخطاء الفيديو أو الحجم لا تُحلّ بتجربة عميل آخر.
-            if last_category in ("fatal", "size"):
-                raise _youtube_failure(last_message) from error
-            # الصوت نُزّل لكن التحويل فشل: أعد المحاولة دون تحويل بدل
-            # إهدار الملف، ثم أبلغ عن ffmpeg فقط إن فشل ذلك أيضًا.
-            if last_category == "ffmpeg":
-                ffmpeg_attempt = plan_item
+        # الجولة الثانية (إن لزم) تعيد الخطة نفسها بلا بروكسي WARP، لأن
+        # عنوان WARP قد يكون محجوبًا أو البروكسي متعطلًا.
+        for round_index in range(2 if warp_proxy_on else 1):
+            if round_index:
+                warp_proxy_on = False
+                print("[YTDLP] استنفدت خطة WARP؛ أعيد بلا بروكسي.",
+                      flush=True)
+            for plan_item in attempts:
+                info, error = attempt(*plan_item)
+                if info is not None:
+                    break
+                # أخطاء الفيديو أو الحجم لا تُحلّ بتجربة عميل آخر.
+                if last_category in ("fatal", "size"):
+                    raise _youtube_failure(last_message) from error
+                # الصوت نُزّل لكن التحويل فشل: أعد المحاولة دون تحويل بدل
+                # إهدار الملف، ثم أبلغ عن ffmpeg فقط إن فشل ذلك أيضًا.
+                if last_category == "ffmpeg":
+                    ffmpeg_attempt = plan_item
+                    break
+            if info is not None or ffmpeg_attempt is not None:
                 break
 
         if info is None and ffmpeg_attempt is not None:

@@ -23,3 +23,23 @@ COPY --from=bgutil /app/types /opt/bgutil/server/types
 
 RUN cd /opt/bgutil/server \
     && deno cache --no-check src/generate_once.ts || true
+
+# ===== تجاوز حجب يوتيوب بلا كوكيز: WARP (wgcf+wireproxy) + bgutil-pot =====
+# wgcf يولّد ملف WireGuard لـ Cloudflare WARP، وwireproxy يشغّله كبروكسي
+# SOCKS5 في مساحة المستخدم (بلا TUN/root). bgutil-pot (Rust) يولّد PO Token
+# بلا Node.js، ومعه إضافة yt-dlp المقابلة. الثنائيات Linux x86_64.
+ARG WGCF_VERSION=2.3.1
+ARG BGUTIL_POT_VERSION=0.8.1
+RUN curl -fsSL -o /usr/local/bin/wgcf \
+        "https://github.com/ViRb3/wgcf/releases/download/v${WGCF_VERSION}/wgcf_${WGCF_VERSION}_linux_amd64" \
+    && curl -fsSL "https://github.com/pufferffish/wireproxy/releases/latest/download/wireproxy_linux_amd64.tar.gz" \
+        | tar -xz -C /usr/local/bin wireproxy \
+    && curl -fsSL -o /usr/local/bin/bgutil-pot \
+        "https://github.com/jim60105/bgutil-ytdlp-pot-provider-rs/releases/download/v${BGUTIL_POT_VERSION}/bgutil-pot-linux-x86_64" \
+    && chmod +x /usr/local/bin/wgcf /usr/local/bin/wireproxy /usr/local/bin/bgutil-pot \
+    && mkdir -p /etc/yt-dlp/plugins/bgutil-ytdlp-pot-provider-rs \
+    && curl -fsSL -o /tmp/pot-plugin.zip \
+        "https://github.com/jim60105/bgutil-ytdlp-pot-provider-rs/releases/download/v${BGUTIL_POT_VERSION}/bgutil-ytdlp-pot-provider-rs.zip" \
+    && unzip -q /tmp/pot-plugin.zip -d /etc/yt-dlp/plugins/bgutil-ytdlp-pot-provider-rs \
+    && rm /tmp/pot-plugin.zip \
+    && wgcf --help >/dev/null && wireproxy --version && bgutil-pot --version

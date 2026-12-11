@@ -1,0 +1,215 @@
+"""خدمات تجاوز حجب يوتيوب بلا كوكيز: بروكسي Cloudflare WARP + مزوّد PO Token.
+
+- ``wireproxy`` يشغّل WireGuard (WARP) في مساحة المستخدم ويفتح SOCKS5 على
+  ``127.0.0.1:1080`` بلا TUN ولا root.
+- ``bgutil-pot server`` (نسخة Rust) يولّد PO Token على ``127.0.0.1:4416``
+  بلا Node.js، وتستهلكه إضافة yt-dlp عبر ``youtubepot-bgutilhttp``.
+
+التفعيل بمتغير البيئة ``WAQQAD_WARP=1`` (تضبطه صورة Modal). بدونه تبقى
+الوحدة خاملة تمامًا فلا يتغير سلوك Render/المحلي.
+
+ملف WARP (``wgcf-profile.conf``) يُؤخذ بالترتيب من:
+1. السر ``WARP_WGCF_PROFILE_B64`` (محتوى الملف بترميز base64).
+2. الملف المخزّن في ``WARP_STATE_DIR`` (Modal Volume، الافتراضي ``/warp``).
+3. تسجيل جديد عبر ``wgcf register`` ثم ``wgcf generate``، ويُحفظ في الدليل.
+"""
+
+import base64
+import os
+import re
+import shutil
+import socket
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+SOCKS_HOST = "127.0.0.1"
+SOCKS_PORT = 1080
+POT_HOST = "127.0.0.1"
+POT_PORT = 4416
+
+SOCKS_URL = f"socks5://{SOCKS_HOST}:{SOCKS_PORT}"
+POT_URL = f"http://{POT_HOST}:{POT_PORT}"
+
+PROFILE_NAME = "wgcf-profile.conf"
+SOCKS_SECTION = f"[Socks5]\nBindAddress = {SOCKS_HOST}:{SOCKS_PORT}\n"
+
+_LOCK = threading.Lock()
+_PROCESSES = {}
+
+
+def warp_enabled():
+    return os.environ.get("WAQQAD_WARP", "").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+
+
+def state_dir():
+    return Path(os.environ.get("WARP_STATE_DIR", "/warp").strip() or "/warp")
+
+
+def port_open(host, port, timeout=0.5):
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _wait_port(host, port, timeout, process=None):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if port_open(host, port):
+            return True
+        if process is not None and process.poll() is not None:
+            return False
+        time.sleep(0.25)
+    return port_open(host, port)
+
+
+def with_socks_section(profile_text):
+    """يضيف قسم [Socks5] إلى ملف wgcf (مرة واحدة، ويستبدل أي قسم سابق)."""
+    text = re.sub(
+        r"(?ms)^\[Socks5\]\s*.*?(?=^\[|\Z)", "", profile_text or ""
+    ).rstrip()
+    return f"{text}\n\n{SOCKS_SECTION}"
+
+
+def _commit_volume():
+    """يثبّت تغييرات Modal Volume إن كان الدليل مجلّدًا مرتبطًا بها."""
+    try:
+        import modal
+        modal.Volume.from_name(
+            os.environ.get("WARP_VOLUME_NAME", "waqqad-warp")
+        ).commit()
+    except Exception:
+        pass
+
+
+def _generate_profile(directory):
+    wgcf = shutil.which("wgcf")
+    if not wgcf:
+        raise RuntimeError("wgcf غير مثبّت")
+    env = dict(os.environ)
+    for cmd in (["register", "--accept-tos"], ["generate"]):
+        try:
+            subprocess.run(
+                [wgcf, *cmd],
+                cwd=str(directory),
+                env=env,
+                check=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                timeout=90,
+            )
+        except subprocess.CalledProcessError as exc:
+            err = (exc.stderr or b"").decode("utf-8", errors="ignore").strip()
+            raise RuntimeError(
+                f"wgcf {' '.join(cmd)} failed: {err[-240:] or exc.returncode}"
+            ) from exc
+    return (directory / PROFILE_NAME).read_text(encoding="utf-8")
+
+
+def load_profile():
+    """يعيد نص wgcf-profile.conf (من السر أو الدليل أو تسجيل جديد)."""
+    encoded = os.environ.get("WARP_WGCF_PROFILE_B64", "").strip()
+    if encoded:
+        return base64.b64decode(encoded).decode("utf-8")
+
+    directory = state_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / PROFILE_NAME
+    if path.is_file() and "[Interface]" in path.read_text(errors="ignore"):
+        return path.read_text(encoding="utf-8")
+
+    text = with_socks_section(_generate_profile(directory))
+    path.write_text(text, encoding="utf-8")
+    path.chmod(0o600)
+    _commit_volume()
+    return text
+
+
+def _spawn(name, command, host, port, timeout):
+    """يشغّل عملية خلفية إن لم يكن المنفذ مفتوحًا، وينتظر جاهزيته."""
+    if port_open(host, port):
+        return True
+    old = _PROCESSES.get(name)
+    if old is not None and old.poll() is None:
+        old.terminate()
+    log_path = Path(os.environ.get("TMPDIR", "/tmp")) / f"{name}.log"
+    log_file = open(log_path, "wb")
+    try:
+        process = subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=log_file,
+            start_new_session=True,
+        )
+    finally:
+        log_file.close()
+    _PROCESSES[name] = process
+    ready = _wait_port(host, port, timeout, process)
+    if not ready:
+        tail = ""
+        try:
+            tail = log_path.read_text(encoding="utf-8", errors="ignore")[-240:].strip()
+        except OSError:
+            pass
+        if tail:
+            print(f"[WARP] {name} لم يفتح المنفذ {port}: {tail}", flush=True)
+    return ready
+
+
+def start_warp_proxy(timeout=30):
+    if port_open(SOCKS_HOST, SOCKS_PORT):
+        return True
+    wireproxy = shutil.which("wireproxy")
+    if not wireproxy:
+        return False
+    config = Path(os.environ.get("TMPDIR", "/tmp")) / PROFILE_NAME
+    config.write_text(with_socks_section(load_profile()), encoding="utf-8")
+    config.chmod(0o600)
+    return _spawn(
+        "wireproxy",
+        [wireproxy, "-c", str(config)],
+        SOCKS_HOST, SOCKS_PORT, timeout,
+    )
+
+
+def start_pot_server(timeout=30):
+    binary = shutil.which("bgutil-pot")
+    if not binary:
+        return False
+    return _spawn(
+        "bgutil-pot",
+        [binary, "server", "--host", POT_HOST, "--port", str(POT_PORT)],
+        POT_HOST, POT_PORT, timeout,
+    )
+
+
+def ensure_services():
+    """يضمن تشغيل الخدمتين ويعيد ``{"proxy": bool, "pot": bool}``.
+
+    آمن للاستدعاء المتكرر: فحص سريع للمنافذ ثم إعادة تشغيل ما سقط فقط.
+    لا يرفع استثناءً؛ الفشل يعني أن المنفذ غير جاهز فيُتجاوز إلى المسار
+    القديم بدل إفشال المهمة.
+    """
+    state = {"proxy": False, "pot": False}
+    if not warp_enabled():
+        return state
+    with _LOCK:
+        for key, starter in (
+            ("proxy", start_warp_proxy), ("pot", start_pot_server),
+        ):
+            try:
+                state[key] = bool(starter())
+            except Exception as e:
+                print(
+                    f"[WARP] تعذّر تشغيل {key}: {type(e).__name__}: {e}",
+                    flush=True,
+                )
+    print(f"[WARP] الجاهزية: {state}", flush=True)
+    return state
