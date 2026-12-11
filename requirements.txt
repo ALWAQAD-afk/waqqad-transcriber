@@ -7,6 +7,6 @@ psycopg-pool==3.3.3
 # حزمة yt-dlp على PyPI بلا اعتماديات إلزامية: yt-dlp-ejs ليست
 # تُثبَّت تلقائيًا، ومن دونها لا يعمل حل تحدّي JavaScript (n/sig)
 # حتى لو كانت Deno مثبّتة، فتضيع صيغ الصوت من عملاء الويب.
-yt-dlp==2026.10.26
+yt-dlp==2026.12.6
 yt-dlp-ejs==0.8.0
 bgutil-ytdlp-pot-provider==2.0.2

@@ -231,7 +231,12 @@ def _download_direct(url, destination_dir, max_bytes):
             )
 
         declared = response.headers.get("Content-Length")
-        if declared and declared.isdigit() and int(declared) > max_bytes:
+        if (
+            max_bytes is not None
+            and declared
+            and declared.isdigit()
+            and int(declared) > max_bytes
+        ):
             raise UrlTooLarge("حجم الملف أكبر من الحد المسموح.")
 
         name = _content_disposition_name(
@@ -258,7 +263,7 @@ def _download_direct(url, destination_dir, max_bytes):
                     if not chunk:
                         continue
                     written += len(chunk)
-                    if written > max_bytes:
+                    if max_bytes is not None and written > max_bytes:
                         raise UrlTooLarge(
                             "حجم الملف أكبر من الحد المسموح."
                         )
@@ -655,6 +660,7 @@ def _youtube_failure(message, category=None):
         )
 
     error.detail = _short_reason(message)
+    error.category = category
     return error
 
 
@@ -748,17 +754,18 @@ def _youtube_options(
     extract_audio=True,
 ):
     options = {
-        "format": "bestaudio/best",
+        "format": "bestaudio[abr<=128]/bestaudio/best",
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
-        "max_filesize": max_bytes,
         "retries": 2,
         "fragment_retries": 2,
         "socket_timeout": 60,
         "outtmpl": {"default": "%(title).120B.%(ext)s"},
         "paths": {"home": str(destination_dir)},
     }
+    if max_bytes is not None:
+        options["max_filesize"] = max_bytes
     if extract_audio:
         options["postprocessors"] = [{
             "key": "FFmpegExtractAudio",
@@ -796,6 +803,9 @@ def _youtube_options(
         youtube_args["player_skip"] = ["webpage"]
     if youtube_args:
         options["extractor_args"] = {"youtube": youtube_args}
+    deno_path = shutil.which("deno")
+    if deno_path:
+        options["js_runtimes"] = {"deno": {"path": deno_path}}
     if pot:
         # يطلب من إضافة bgutil توليد التوكن عبر سكربت Deno الجاهز.
         _relax_pot_timeouts()
@@ -803,9 +813,6 @@ def _youtube_options(
         options["extractor_args"]["youtubepot-bgutilscript"] = {
             "server_home": [POT_SERVER_HOME]
         }
-        deno_path = shutil.which("deno")
-        if deno_path:
-            options["js_runtimes"] = {"deno": {"path": deno_path}}
     # مخرج اختياري إن حجب يوتيوب عنوان الخادم نهائيًا.
     proxy = os.environ.get("YTDLP_PROXY", "").strip()
     if proxy:
@@ -1162,7 +1169,18 @@ def _youtube_attempt_plan(cookies_file, cookies_auth, pot_ready):
     # 1) عملاء لا تحتاج حسابًا ولا JavaScript: الأثبت من عنوان الخادم.
     add(YOUTUBE_JS_FREE_CLIENTS, None)
 
-    # 2) كوكيز موثّقة: اترك yt-dlp يختار عملاءه الموثّقين ثم صرّح بها.
+    # 2) عملاء الويب مع PO Token بدون كوكيز أولًا، لتفادي استهلاك الكوكيز.
+    if pot_ready:
+        for group in YOUTUBE_POT_CLIENTS:
+            add(
+                group,
+                None,
+                use_pot=True,
+                force_pot=True,
+            )
+
+    # 3) كوكيز موثّقة: اترك yt-dlp يختار عملاءه الموثّقين ثم صرّح بها،
+    #    ثم اجمعها مع PO Token عند الحاجة.
     if cookies_auth:
         add(None, cookies_file)
         add(
@@ -1172,16 +1190,14 @@ def _youtube_attempt_plan(cookies_file, cookies_auth, pot_ready):
             ),
             cookies_file,
         )
-
-    # 3) عملاء الويب مع PO Token، فقط بعد تحقق حقيقي من المزوّد.
-    if pot_ready:
-        for group in YOUTUBE_POT_CLIENTS:
-            add(
-                group,
-                cookies_file if cookies_auth else None,
-                use_pot=True,
-                force_pot=True,
-            )
+        if pot_ready:
+            for group in YOUTUBE_POT_CLIENTS:
+                add(
+                    group,
+                    cookies_file,
+                    use_pot=True,
+                    force_pot=True,
+                )
 
     # 4) محاولة بالكوكيز حتى لو كانت غير موثّقة؛ قد تفيد جلسة ويب سليمة.
     if cookies_file:
@@ -1329,7 +1345,7 @@ def _download_youtube(url, destination_dir, max_bytes, cookies_text=None):
             "المشكلة في بيئة الخادم (JavaScript/PO Token)."
         )
     size = target.stat().st_size
-    if size > max_bytes:
+    if max_bytes is not None and size > max_bytes:
         target.unlink(missing_ok=True)
         raise UrlTooLarge("حجم الملف أكبر من الحد المسموح.")
 
@@ -1345,7 +1361,7 @@ def display_name_for_url(url):
     return name or "رابط خارجي"
 
 
-def download_url(url, destination_dir, max_bytes, cookies_text=None):
+def download_url(url, destination_dir, max_bytes=None, cookies_text=None):
     """ينزّل الرابط ويعيد (المسار، الحجم، الاسم الظاهر)."""
     if not is_url(url):
         raise UnsupportedUrl("الرابط غير صالح.")
@@ -1353,7 +1369,10 @@ def download_url(url, destination_dir, max_bytes, cookies_text=None):
 
     destination = Path(destination_dir)
     destination.mkdir(parents=True, exist_ok=True)
-    max_bytes = max(1, int(max_bytes))
+    if max_bytes is not None:
+        max_bytes = int(max_bytes)
+        if max_bytes <= 0:
+            max_bytes = None
 
     if is_youtube(url):
         return _download_youtube(

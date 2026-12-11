@@ -178,8 +178,19 @@ COHERE_API_KEYS = [
 ]
 
 COHERE_URL = "https://api.cohere.com/v2/audio/transcriptions"
-COHERE_MODEL = "cohere-transcribe-arabic-07-2026"
-COHERE_LANGUAGE = "ar"
+COHERE_MODEL = (
+    os.environ.get("COHERE_MODEL", "cohere-transcribe-2.0").strip()
+    or "cohere-transcribe-2.0"
+)
+COHERE_LANGUAGE = (
+    os.environ.get("COHERE_LANGUAGE", "ar").strip()
+    or "ar"
+)
+COHERE_ENGINE_LABEL = (
+    "Cohere Transcribe 2.0"
+    if COHERE_MODEL == "cohere-transcribe-2.0"
+    else f"Cohere ({COHERE_MODEL})"
+)
 
 # 24 kbps ≈ 21.6 MB لكل ساعتين؛ أي بهامش جيد تحت حد Cohere البالغ 25 MB.
 COHERE_SEGMENT_SECONDS = 7200
@@ -230,12 +241,15 @@ TRANSCRIBER_LOG_CHAT_ID = os.environ.get(
     ""
 ).strip()
 
-# حد تنزيل الروابط أكبر من حد تيليجرام، لأن الرابط لا يمر عبر البوت.
-# الافتراضي 150MB يكفي محاضرة طويلة بصيغة mp3 مضغوطة.
+# 0 أو فارغ يعني بلا حد حجم لتنزيل الروابط (يوتيوب والروابط المباشرة).
 TRANSCRIBER_URL_MAX_MB = float(
-    os.environ.get("TRANSCRIBER_URL_MAX_MB", "150") or 150
+    os.environ.get("TRANSCRIBER_URL_MAX_MB", "0") or 0
 )
-MAX_URL_BYTES = int(TRANSCRIBER_URL_MAX_MB * 1024 * 1024)
+MAX_URL_BYTES = (
+    int(TRANSCRIBER_URL_MAX_MB * 1024 * 1024)
+    if TRANSCRIBER_URL_MAX_MB > 0
+    else None
+)
 
 # هوية المطوّر والمساهمين، تظهر في /about و/start.
 DEVELOPER_NAME = os.environ.get(
@@ -2552,7 +2566,7 @@ def finalize_transcript(job_id, transcript, engine):
     )
 
     engine_label = (
-        "Cohere Arabic"
+        COHERE_ENGINE_LABEL
         if engine == "cohere"
         else "Deepgram (احتياطي)"
     )
@@ -3390,7 +3404,7 @@ def log_transcription_success(job_id):
     )
     engine = job.get("engine")
     engine_label = (
-        "Cohere Arabic" if engine == "cohere"
+        COHERE_ENGINE_LABEL if engine == "cohere"
         else "Deepgram (احتياطي)" if engine == "deepgram"
         else str(engine or "غير معروف")
     )
@@ -4609,10 +4623,40 @@ def _fail_url_job(job_id, label, reason, notify, user_message, detail=""):
     _url_status(job_id, user_message, notify)
 
 
+_LAST_COOKIE_ALERT_AT = 0.0
+_COOKIE_ALERT_LOCK = threading.Lock()
+_COOKIE_ALERT_COOLDOWN = 3600.0
+
+
+def _notify_developer_cookies_expired(job_id, detail=""):
+    """تنبيه المطوّر مرة كل ساعة عند فشل يوتيوب بالتحقق مع وجود كوكيز مخزّنة."""
+    global _LAST_COOKIE_ALERT_AT
+    if not DEVELOPER_CHAT_ID:
+        return
+    now = time.monotonic()
+    with _COOKIE_ALERT_LOCK:
+        if _LAST_COOKIE_ALERT_AT and (now - _LAST_COOKIE_ALERT_AT) < _COOKIE_ALERT_COOLDOWN:
+            return
+        _LAST_COOKIE_ALERT_AT = now
+    try:
+        snippet = f"\nالتفصيل: {detail[:250]}" if detail else ""
+        telegram_send_message(
+            DEVELOPER_CHAT_ID,
+            "⚠️ تنبيه كوكيز يوتيوب:\n"
+            "فشل تنزيل رابط يوتيوب بسبب فحص التحقق رغم وجود كوكيز مخزّنة.\n"
+            "غالبًا انتهت صلاحية الجلسة؛ أرسل ملف cookies.txt جديدًا أو افحصه بـ /cookies."
+            f"{snippet}\n"
+            f"🆔 المهمة: {job_id}"
+        )
+    except Exception as e:
+        print(f"[COOKIES ALERT] failed: {e}", flush=True)
+
+
 def run_url_job(job_id, url, destination, notify=True):
     """ينزّل الرابط ثم يمرّره إلى مسار التفريغ نفسه."""
     job = get_job(job_id) or {}
     label = job_label(job, url_media.display_name_for_url(url))
+    cookies_text = None
 
     try:
         update_job(job_id, status="processing", stage="downloading_url")
@@ -4666,13 +4710,17 @@ def run_url_job(job_id, url, destination, notify=True):
         process_transcription_job(job_id, media_path)
 
     except url_media.UrlTooLarge:
+        limit_note = (
+            f" ({int(TRANSCRIBER_URL_MAX_MB)}MB)"
+            if TRANSCRIBER_URL_MAX_MB > 0
+            else ""
+        )
         _fail_url_job(
             job_id,
             label,
             "url file too large",
             notify,
-            f"⚠️ {label}: الملف أكبر من الحد المسموح "
-            f"({int(TRANSCRIBER_URL_MAX_MB)}MB).\n"
+            f"⚠️ {label}: الملف أكبر من الحد المسموح{limit_note}.\n"
             "أرسل مقطعًا أقصر أو ارفع ملفًا مضغوطًا."
         )
     except url_media.UnsupportedUrl as e:
@@ -4685,6 +4733,8 @@ def run_url_job(job_id, url, destination, notify=True):
             "أرسل رابط يوتيوب أو رابط ملف مباشر."
         )
     except url_media.UrlError as e:
+        if getattr(e, "category", None) == "auth" and cookies_text:
+            _notify_developer_cookies_expired(job_id, getattr(e, "detail", ""))
         _fail_url_job(
             job_id,
             label,
@@ -4743,11 +4793,16 @@ def handle_bot_url(chat, sender, url):
     )
 
     display_name = url_media.display_name_for_url(url)
+    limit_line = (
+        f"📦 الحد الأقصى: {int(TRANSCRIBER_URL_MAX_MB)}MB\n"
+        if MAX_URL_BYTES
+        else ""
+    )
     send_status_message(
         job_id,
         chat_id,
         f"🔗 وصلني الرابط: {display_name}\n"
-        f"📦 الحد الأقصى: {int(TRANSCRIBER_URL_MAX_MB)}MB\n\n"
+        f"{limit_line}\n"
         "سأنزّله وأفرّغه، وستصل النتيجة هنا.\n"
         "يمكنك إغلاق المحادثة."
     )
