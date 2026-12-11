@@ -46,23 +46,11 @@ def _secrets() -> list[modal.Secret]:
     return [modal.Secret.from_name(name) for name in SECRET_NAMES]
 
 
-# الصورة تحتوي Python + ffmpeg/ffprobe + مكتبات requirements.txt، ثم
-# modal وFastAPI المطلوبين لتشغيل نقطة ASGI. نسخ المشروع المحلي متعمد
-# ليشمل app.py ووحداته وwarraq.html وكل ما يقرأه التطبيق من القرص.
+# الصورة تحتوي Python + ffmpeg/ffprobe + Deno + مزوّد PO Token (bgutil)
+# عبر Dockerfile.modal، ثم مكتبات requirements.txt وmodal وFastAPI.
+# نسخ المشروع المحلي متعمد ليشمل app.py ووحداته وwarraq.html وكل ما يقرأه التطبيق.
 image = (
-    modal.Image.debian_slim(python_version="3.12")
-    .apt_install(
-        "ffmpeg",
-        "curl",
-        "ca-certificates",
-        "unzip",
-        "libcairo2",
-        "libpango-1.0-0",
-        "libjpeg62-turbo",
-        "libgif7",
-        "librsvg2-2",
-        "libpixman-1-0",
-    )
+    modal.Image.from_dockerfile("Dockerfile.modal")
     .pip_install_from_requirements("requirements.txt")
     .pip_install(
         "modal>=1.0,<2.0",
@@ -92,6 +80,7 @@ image = (
         "PYTHONUNBUFFERED": "1",
         "PYTHONPATH": PROJECT_ROOT,
         "TMPDIR": "/tmp",
+        "DENO_DIR": "/opt/bgutil/server/.cache/deno",
         "WAQQAD_MODAL_MODE": "1",
     })
 )

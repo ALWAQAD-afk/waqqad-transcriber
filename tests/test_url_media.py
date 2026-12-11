@@ -290,6 +290,21 @@ class TestYoutubeCookies(unittest.TestCase):
                 ["missing_pot"]
             )
 
+    def test_options_omit_max_filesize_when_unlimited(self):
+        with TemporaryDirectory() as temp:
+            options = url_media._youtube_options(Path(temp), None, None)
+        self.assertNotIn("max_filesize", options)
+        self.assertEqual(options["format"], "bestaudio[abr<=128]/bestaudio/best")
+
+    def test_options_include_deno_runtime_without_pot(self):
+        with TemporaryDirectory() as temp:
+            with mock.patch("url_media.shutil.which", return_value="/usr/local/bin/deno"):
+                options = url_media._youtube_options(Path(temp), None, None, pot=False)
+        self.assertEqual(
+            options["js_runtimes"],
+            {"deno": {"path": "/usr/local/bin/deno"}},
+        )
+
     def test_options_omit_missing_pot_by_default(self):
         with TemporaryDirectory() as temp:
             options = url_media._youtube_options(Path(temp), 1024, None)
@@ -416,6 +431,38 @@ class TestPotProvider(unittest.TestCase):
             for clients, use_cookies, use_pot, force_pot in plan
         ]
         self.assertEqual(len(keys), len(set(keys)))
+
+    def test_plan_tries_pot_without_cookies_before_cookies(self):
+        plan = url_media._youtube_attempt_plan(
+            Path("/tmp/cookies.txt"), cookies_auth=True, pot_ready=True
+        )
+        pot_no_cookie = [
+            i for i, (_, use_c, use_pot, _) in enumerate(plan)
+            if use_pot and use_c is None
+        ]
+        cookie_positions = [
+            i for i, (_, use_c, _, _) in enumerate(plan)
+            if use_c is not None
+        ]
+        self.assertTrue(pot_no_cookie)
+        self.assertTrue(cookie_positions)
+        self.assertLess(min(pot_no_cookie), min(cookie_positions))
+
+    def test_direct_download_allows_unlimited_when_max_bytes_is_none(self):
+        fake_response = FakeResponse(
+            headers={"Content-Type": "audio/mpeg", "Content-Length": "1024"},
+            chunks=[b"a" * 512, b"b" * 512],
+        )
+        with TemporaryDirectory() as temp:
+            with mock.patch.object(url_media, "_is_public_host", return_value=True), \
+                 mock.patch.object(url_media.requests, "get", return_value=fake_response):
+                path, size, _ = url_media.download_url(
+                    "https://example.com/lecture.mp3",
+                    temp,
+                    max_bytes=None,
+                )
+            self.assertEqual(size, 1024)
+            self.assertTrue(path.is_file())
 
     def test_plan_puts_pot_after_js_free_clients(self):
         plan = url_media._youtube_attempt_plan(

@@ -1,0 +1,25 @@
+# صورة أساس لـ Modal: تتضمن Deno ومزوّد PO Token (bgutil) بنفس نسخ Dockerfile
+# حتى يعمل حل JavaScript (yt-dlp-ejs) وتوليد PO Token على Modal دون كوكيز.
+FROM brainicism/bgutil-ytdlp-pot-provider:2.0.2-deno AS bgutil
+
+FROM python:3.12-slim-bookworm
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg unzip curl ca-certificates \
+        libcairo2 libpango-1.0-0 libjpeg62-turbo libgif7 librsvg2-2 libpixman-1-0 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=bgutil /usr/bin/deno /usr/local/bin/deno
+COPY --from=bgutil /app/.cache /opt/bgutil/server/.cache
+ENV DENO_DIR=/opt/bgutil/server/.cache/deno
+RUN chmod +x /usr/local/bin/deno && deno --version
+
+COPY --from=bgutil /app/src /opt/bgutil/server/src
+COPY --from=bgutil /app/node_modules /opt/bgutil/server/node_modules
+COPY --from=bgutil /app/package.json /opt/bgutil/server/package.json
+COPY --from=bgutil /app/deno.lock /opt/bgutil/server/deno.lock
+COPY --from=bgutil /app/tsconfig.json /opt/bgutil/server/tsconfig.json
+COPY --from=bgutil /app/types /opt/bgutil/server/types
+
+RUN cd /opt/bgutil/server \
+    && deno cache --no-check src/generate_once.ts || true
