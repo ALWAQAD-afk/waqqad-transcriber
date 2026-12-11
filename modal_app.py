@@ -44,8 +44,7 @@ PROJECT_ROOT = "/root/project"
 # إقلاع. يمكن بدلًا منه وضع الملف في سر Modal: WARP_WGCF_PROFILE_B64.
 WARP_DIR = "/warp"
 MODAL_WORKER_REGION = (
-    os.environ.get("MODAL_WORKER_REGION", "eu-central").strip()
-    or "eu-central"
+    os.environ.get("MODAL_WORKER_REGION", "").strip() or None
 )
 warp_volume = modal.Volume.from_name(
     os.environ.get("WARP_VOLUME_NAME", "waqqad-warp"),
@@ -198,7 +197,7 @@ def process_job(payload: dict[str, Any]) -> dict[str, Any]:
 
     # تشغيل wireproxy وbgutil-pot في الخلفية مسبقًا (آمن إن كانا يعملان).
     # فشلهما لا يوقف المهمة؛ التنزيل يتراجع إلى المسارات الاحتياطية.
-    if str(payload.get("kind") or "") in {"bot", "url"}:
+    if os.environ.get("WAQQAD_WARP", "1").strip() not in {"0", "false", "no"}:
         warp_services.ensure_services()
 
     job_id = str(payload.get("job_id") or "").strip()
