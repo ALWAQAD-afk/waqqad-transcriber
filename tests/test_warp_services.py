@@ -69,6 +69,40 @@ class WarpServicesTests(unittest.TestCase):
             state = warp_services.ensure_services()
         self.assertEqual(state, {"proxy": False, "pot": True})
 
+    def test_with_socks_section_pins_endpoint_to_ipv4(self):
+        profile = (
+            "[Interface]\nPrivateKey = x\nAddress = 172.16.0.2/32\n\n"
+            "[Peer]\nAllowedIPs = 0.0.0.0/0\n"
+            "Endpoint = engage.cloudflareclient.com:2408\n"
+        )
+        fake_addr = [(socket.AF_INET, socket.SOCK_DGRAM, 17, "", ("162.159.192.1", 2408))]
+        with mock.patch("socket.getaddrinfo", return_value=fake_addr):
+            out = warp_services.with_socks_section(profile)
+        self.assertIn("Endpoint = 162.159.192.1:2408", out)
+        overridden = warp_services.with_socks_section(
+            profile, endpoint_override="162.159.193.1:4500"
+        )
+        self.assertIn("Endpoint = 162.159.193.1:4500", overridden)
+
+    def test_ensure_services_retries_alternate_endpoint_on_exit_ip_timeout(self):
+        with mock.patch.dict(os.environ, {"WAQQAD_WARP": "1"}), \
+             mock.patch.object(
+                 warp_services, "start_warp_proxy", return_value=True
+             ) as start_proxy, \
+             mock.patch.object(
+                 warp_services, "start_pot_server", return_value=True
+             ), \
+             mock.patch.object(
+                 warp_services, "check_exit_ip", side_effect=[None, "104.28.9.9"]
+             ):
+            state = warp_services.ensure_services()
+        self.assertEqual(state, {"proxy": True, "pot": True})
+        self.assertEqual(start_proxy.call_count, 2)
+        self.assertEqual(
+            start_proxy.call_args.kwargs,
+            {"endpoint_override": "162.159.193.1:4500", "restart": True},
+        )
+
 
 class WarpPlanTests(unittest.TestCase):
     def test_warp_plan_starts_without_cookies_and_skips_anon_cookies(self):
