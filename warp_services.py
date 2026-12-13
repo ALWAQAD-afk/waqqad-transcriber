@@ -37,6 +37,10 @@ PROFILE_NAME = "wgcf-profile.conf"
 SOCKS_SECTION = f"[Socks5]\nBindAddress = {SOCKS_HOST}:{SOCKS_PORT}\n"
 POT_PLUGIN_DIR = Path("/etc/yt-dlp/plugins/bgutil-ytdlp-pot-provider-rs")
 EXIT_IP_URL = "https://api.ipify.org"
+DEFAULT_WARP_ENDPOINTS = (
+    "162.159.192.1:2408",
+    "162.159.193.1:4500",
+)
 
 _LOCK = threading.Lock()
 _PROCESSES = {}
@@ -94,12 +98,58 @@ def strip_ipv6(profile_text):
     return "\n".join(cleaned)
 
 
-def with_socks_section(profile_text):
-    """ينقّي الملف إلى IPv4 فقط ويضيف قسم [Socks5] (مرة واحدة دون تكرار)."""
+def resolve_endpoint_ipv4(endpoint):
+    """يثبّت Endpoint الخاص بـ WireGuard على عنوان IPv4 صريح لتجنب مسار IPv6 المعطّل."""
+    raw = (endpoint or "").strip()
+    if not raw:
+        return DEFAULT_WARP_ENDPOINTS[0]
+    if raw.startswith("["):
+        return DEFAULT_WARP_ENDPOINTS[0]
+    host, sep, port = raw.rpartition(":")
+    if not sep or not host or not port.isdigit():
+        return DEFAULT_WARP_ENDPOINTS[0]
+    try:
+        socket.inet_aton(host)
+        return f"{host}:{port}"
+    except OSError:
+        pass
+    try:
+        infos = socket.getaddrinfo(
+            host, int(port), socket.AF_INET, socket.SOCK_DGRAM
+        )
+        if infos:
+            return f"{infos[0][4][0]}:{port}"
+    except OSError:
+        pass
+    return DEFAULT_WARP_ENDPOINTS[0]
+
+
+def pin_endpoint_ipv4(profile_text, endpoint_override=None):
+    """يستبدل سطر Endpoint بعنوان IPv4 صريح (أو المنفذ البديل عند التحديد)."""
+    lines = []
+    for raw_line in (profile_text or "").splitlines():
+        match = re.match(
+            r"^(\s*Endpoint\s*=\s*)(.+)$", raw_line, flags=re.IGNORECASE
+        )
+        if match:
+            target = (
+                endpoint_override
+                or resolve_endpoint_ipv4(match.group(2))
+            )
+            lines.append(f"{match.group(1)}{target}")
+        else:
+            lines.append(raw_line)
+    return "\n".join(lines)
+
+
+def with_socks_section(profile_text, endpoint_override=None):
+    """ينقّي الملف إلى IPv4 فقط ويثبّت Endpoint على IPv4 ويضيف قسم [Socks5]."""
     text = re.sub(
         r"(?ms)^\[Socks5\]\s*.*?(?=^\[|\Z)", "", profile_text or ""
     )
-    text = strip_ipv6(text).rstrip()
+    text = pin_endpoint_ipv4(
+        strip_ipv6(text), endpoint_override=endpoint_override
+    ).rstrip()
     return f"{text}\n\n{SOCKS_SECTION}"
 
 
@@ -158,9 +208,24 @@ def load_profile():
     return text
 
 
-def _spawn(name, command, host, port, timeout):
+def _stop_process(name, host, port, wait_seconds=2.0):
+    old = _PROCESSES.pop(name, None)
+    if old is not None and old.poll() is None:
+        old.terminate()
+        try:
+            old.wait(timeout=wait_seconds)
+        except subprocess.TimeoutExpired:
+            old.kill()
+    deadline = time.monotonic() + wait_seconds
+    while time.monotonic() < deadline and port_open(host, port, timeout=0.2):
+        time.sleep(0.1)
+
+
+def _spawn(name, command, host, port, timeout, restart=False):
     """يشغّل عملية خلفية إن لم يكن المنفذ مفتوحًا، وينتظر جاهزيته."""
-    if port_open(host, port):
+    if restart:
+        _stop_process(name, host, port)
+    elif port_open(host, port):
         return True
     old = _PROCESSES.get(name)
     if old is not None and old.poll() is None:
@@ -190,19 +255,22 @@ def _spawn(name, command, host, port, timeout):
     return ready
 
 
-def start_warp_proxy(timeout=30):
-    if port_open(SOCKS_HOST, SOCKS_PORT):
+def start_warp_proxy(timeout=30, endpoint_override=None, restart=False):
+    if not restart and port_open(SOCKS_HOST, SOCKS_PORT):
         return True
     wireproxy = shutil.which("wireproxy")
     if not wireproxy:
         return False
     config = Path(os.environ.get("TMPDIR", "/tmp")) / PROFILE_NAME
-    config.write_text(with_socks_section(load_profile()), encoding="utf-8")
+    config.write_text(
+        with_socks_section(load_profile(), endpoint_override=endpoint_override),
+        encoding="utf-8",
+    )
     config.chmod(0o600)
     return _spawn(
         "wireproxy",
         [wireproxy, "-c", str(config)],
-        SOCKS_HOST, SOCKS_PORT, timeout,
+        SOCKS_HOST, SOCKS_PORT, timeout, restart=restart,
     )
 
 
@@ -268,6 +336,22 @@ def ensure_services():
                     flush=True,
                 )
     if state["proxy"] and not check_exit_ip():
-        state["proxy"] = False
+        # إذا فشل النفق على المنفذ الافتراضي (2408)، نعيد التشغيل مرة واحدة
+        # على منفذ Cloudflare WARP البديل (4500) قبل تعطيل البروكسي.
+        recovered = False
+        try:
+            with _LOCK:
+                if start_warp_proxy(
+                    endpoint_override=DEFAULT_WARP_ENDPOINTS[1],
+                    restart=True,
+                ):
+                    recovered = bool(check_exit_ip())
+        except Exception as e:
+            print(
+                f"[WARP] تعذّرت إعادة تشغيل WARP على المنفذ البديل: "
+                f"{type(e).__name__}: {e}",
+                flush=True,
+            )
+        state["proxy"] = recovered
     print(f"[WARP] الجاهزية: {state}", flush=True)
     return state
