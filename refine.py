@@ -3,6 +3,7 @@ import re
 import time
 import random
 import difflib
+import threading
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -14,6 +15,7 @@ import requests
 # ============================================================
 
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GEMINI_API_KEYS = os.environ.get("GEMINI_API_KEYS", "").strip()
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 
 GEMINI_URL = (
@@ -21,8 +23,22 @@ GEMINI_URL = (
     f"{GEMINI_MODEL}:generateContent"
 )
 
+# مزوّد احتياطي متوافق مع واجهة OpenAI (مثل SubQ Savant أو OpenRouter أو DeepSeek)
+REFINE_FALLBACK_BASE_URL = os.environ.get(
+    "REFINE_FALLBACK_BASE_URL", ""
+).strip()
+REFINE_FALLBACK_API_KEY = os.environ.get(
+    "REFINE_FALLBACK_API_KEY", ""
+).strip()
+REFINE_FALLBACK_MODEL = os.environ.get(
+    "REFINE_FALLBACK_MODEL", ""
+).strip()
+REFINE_FALLBACK_REASONING_EFFORT = os.environ.get(
+    "REFINE_FALLBACK_REASONING_EFFORT", "low"
+).strip()
+
 # حجم القطعة آمن للـ API، ويصغر تلقائياً إذا رفض الخادم النص.
-REFINE_CHUNK_CHARS = int(os.environ.get("REFINE_CHUNK_CHARS", "3500"))
+REFINE_CHUNK_CHARS = int(os.environ.get("REFINE_CHUNK_CHARS", "8000"))
 REFINE_MIN_CHUNK_CHARS = int(os.environ.get("REFINE_MIN_CHUNK_CHARS", "500"))
 REFINE_TIMEOUT = int(os.environ.get("REFINE_TIMEOUT", "180"))
 REFINE_MAX_RETRIES = int(os.environ.get("REFINE_MAX_RETRIES", "3"))
@@ -33,6 +49,57 @@ REFINE_THINKING_LEVEL = os.environ.get(
 REFINE_CONCURRENCY = max(
     1, int(os.environ.get("REFINE_CONCURRENCY", "3"))
 )
+
+_KEY_LOCK = threading.Lock()
+_KEY_OFFSET = 0
+
+
+def _parse_key_list(raw):
+    if not raw:
+        return []
+    seen = set()
+    keys = []
+    for part in re.split(r"[,;\n]+", str(raw)):
+        key = part.strip()
+        if key and key not in seen:
+            seen.add(key)
+            keys.append(key)
+    return keys
+
+
+def _gemini_keys():
+    keys = []
+    seen = set()
+    for candidate in [GEMINI_API_KEY, *_parse_key_list(GEMINI_API_KEYS)]:
+        key = (candidate or "").strip()
+        if key and key not in seen:
+            seen.add(key)
+            keys.append(key)
+    return keys
+
+
+def _fallback_configured():
+    return bool(
+        (REFINE_FALLBACK_BASE_URL or "").strip()
+        and (REFINE_FALLBACK_API_KEY or "").strip()
+        and (REFINE_FALLBACK_MODEL or "").strip()
+    )
+
+
+def _ordered_gemini_keys(keys):
+    if len(keys) <= 1:
+        return list(keys)
+    with _KEY_LOCK:
+        start = _KEY_OFFSET % len(keys)
+    return keys[start:] + keys[:start]
+
+
+def _advance_gemini_key_offset(count):
+    global _KEY_OFFSET
+    if count <= 1:
+        return
+    with _KEY_LOCK:
+        _KEY_OFFSET = (_KEY_OFFSET + 1) % count
 
 
 class GeminiError(RuntimeError):
@@ -296,7 +363,7 @@ def _build_prompt(chunk, mode, strict=False):
 
 
 # ============================================================
-# استدعاء Gemini
+# استدعاء Gemini والمزوّد الاحتياطي المتوافق مع OpenAI
 # ============================================================
 
 def _looks_too_long(body):
@@ -337,6 +404,7 @@ def _sleep_backoff(attempt, retry_after=None):
 
 def _clean_output(text):
     text = (text or "").strip()
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S | re.I).strip()
 
     text = re.sub(r"^```[a-zA-Z0-9_-]*\s*\n?", "", text)
     text = re.sub(r"\n?```\s*$", "", text)
@@ -401,12 +469,47 @@ def _parse_response(response):
     return text
 
 
+def _parse_openai_response(response):
+    try:
+        data = response.json()
+    except Exception as exc:
+        raise GeminiError("رد غير صالح من المزوّد الاحتياطي للتدقيق") from exc
+
+    choices = data.get("choices") or []
+    if not choices:
+        raise GeminiBlocked("لم يعُد المزوّد الاحتياطي بأي نص")
+
+    choice = choices[0]
+    finish_reason = choice.get("finish_reason")
+
+    if finish_reason == "length":
+        raise GeminiTruncated("اقتُطع رد المزوّد الاحتياطي")
+    if finish_reason == "content_filter":
+        raise GeminiBlocked("حجب المزوّد الاحتياطي النص")
+
+    content = (choice.get("message") or {}).get("content")
+    if isinstance(content, list):
+        text = "".join(
+            part.get("text", "")
+            for part in content
+            if isinstance(part, dict) and part.get("type") != "thinking"
+        )
+    else:
+        text = content or ""
+
+    text = _clean_output(text)
+    if not text:
+        raise GeminiError("رد فارغ من المزوّد الاحتياطي للتدقيق")
+
+    return text
+
+
 def _max_tokens_for(chunk):
     estimate = int(len(chunk) * 1.6) + 512
     return max(1024, min(32768, estimate))
 
 
-def _post_gemini(prompt, chunk, mode):
+def _post_gemini_single_attempt(prompt, chunk, mode, api_key):
     temperature = 0.1 if mode == "conservative" else 0.3
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
@@ -419,48 +522,25 @@ def _post_gemini(prompt, chunk, mode):
         },
     }
     headers = {
-        "x-goog-api-key": GEMINI_API_KEY,
+        "x-goog-api-key": api_key,
         "Content-Type": "application/json",
     }
 
-    last_error = None
-    attempt = 0
     thinking_config = True
 
-    while attempt <= REFINE_MAX_RETRIES:
-        try:
-            response = requests.post(
-                GEMINI_URL,
-                headers=headers,
-                json=payload,
-                timeout=REFINE_TIMEOUT,
-            )
-        except requests.RequestException as exc:
-            last_error = exc
-            if attempt >= REFINE_MAX_RETRIES:
-                raise GeminiError(
-                    f"تعذر الاتصال بخدمة التدقيق: {exc}"
-                ) from exc
-            _sleep_backoff(attempt)
-            attempt += 1
-            continue
-
+    while True:
+        response = requests.post(
+            GEMINI_URL,
+            headers=headers,
+            json=payload,
+            timeout=REFINE_TIMEOUT,
+        )
         status = response.status_code
 
         if status == 200:
             return _parse_response(response)
 
         body = response.text[:500]
-
-        if status in (401, 403):
-            raise GeminiFatalError(
-                "مفتاح خدمة التدقيق غير صالح أو غير مصرح"
-            )
-
-        if status == 404:
-            raise GeminiFatalError(
-                f"موديل التدقيق غير متاح: {GEMINI_MODEL}"
-            )
 
         if status in (400, 413):
             if _looks_auth_error(body):
@@ -486,10 +566,195 @@ def _post_gemini(prompt, chunk, mode):
                 f"خطأ من خدمة التدقيق (HTTP {status}): {body}"
             )
 
-        if status == 429:
+        return response
+
+
+def _post_gemini_with_keys(prompt, chunk, mode, keys):
+    last_error = None
+    attempt = 0
+
+    while attempt <= REFINE_MAX_RETRIES:
+        ordered_keys = _ordered_gemini_keys(keys)
+        all_quota = True
+        all_auth_failed = True
+        retry_after = None
+
+        for key_idx, api_key in enumerate(ordered_keys):
+            try:
+                result = _post_gemini_single_attempt(
+                    prompt, chunk, mode, api_key
+                )
+            except requests.RequestException as exc:
+                last_error = exc
+                all_quota = False
+                all_auth_failed = False
+                if attempt >= REFINE_MAX_RETRIES:
+                    raise GeminiError(
+                        f"تعذر الاتصال بخدمة التدقيق: {exc}"
+                    ) from exc
+                break
+            except GeminiFatalError as exc:
+                if "مفتاح" in str(exc) and key_idx + 1 < len(ordered_keys):
+                    _advance_gemini_key_offset(len(keys))
+                    last_error = exc
+                    all_quota = False
+                    continue
+                raise
+
+            if isinstance(result, str):
+                return result
+
+            response = result
+            status = response.status_code
+            body = response.text[:500]
+
+            if status in (401, 403):
+                last_error = GeminiFatalError(
+                    "مفتاح خدمة التدقيق غير صالح أو غير مصرح"
+                )
+                all_quota = False
+                if key_idx + 1 < len(ordered_keys):
+                    _advance_gemini_key_offset(len(keys))
+                    continue
+                raise last_error
+
+            all_auth_failed = False
+
+            if status == 404:
+                raise GeminiFatalError(
+                    f"موديل التدقيق غير متاح: {GEMINI_MODEL}"
+                )
+
+            if status == 429:
+                retry_after = response.headers.get("Retry-After")
+                last_error = GeminiError("HTTP 429")
+                _advance_gemini_key_offset(len(keys))
+                if key_idx + 1 < len(ordered_keys):
+                    continue
+                break
+
+            all_quota = False
+
+            if status in (500, 502, 503, 504):
+                if attempt >= REFINE_MAX_RETRIES:
+                    raise GeminiError(
+                        f"خدمة التدقيق غير متاحة (HTTP {status})"
+                    )
+                last_error = GeminiError(f"HTTP {status}")
+                break
+
+            raise GeminiError(
+                f"خطأ من خدمة التدقيق (HTTP {status}): {body}"
+            )
+
+        if all_auth_failed and isinstance(last_error, GeminiFatalError):
+            raise last_error
+
+        if all_quota:
             if attempt >= REFINE_MAX_RETRIES:
                 raise GeminiQuotaError(
                     "تم تجاوز حد استخدام خدمة التدقيق مؤقتاً"
+                )
+            _sleep_backoff(attempt, retry_after)
+            attempt += 1
+            continue
+
+        if attempt >= REFINE_MAX_RETRIES:
+            raise GeminiError(
+                f"فشل التدقيق بعد عدة محاولات: {last_error}"
+            )
+        _sleep_backoff(attempt)
+        attempt += 1
+
+    raise GeminiError(
+        f"فشل التدقيق بعد عدة محاولات: {last_error}"
+    )
+
+
+def _post_openai_fallback(prompt, chunk, mode):
+    base_url = REFINE_FALLBACK_BASE_URL.rstrip("/")
+    url = f"{base_url}/chat/completions"
+    temperature = 0.1 if mode == "conservative" else 0.3
+    payload = {
+        "model": REFINE_FALLBACK_MODEL,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": temperature,
+        "max_tokens": _max_tokens_for(chunk),
+    }
+    if REFINE_FALLBACK_REASONING_EFFORT:
+        payload["reasoning_effort"] = REFINE_FALLBACK_REASONING_EFFORT
+
+    headers = {
+        "Authorization": f"Bearer {REFINE_FALLBACK_API_KEY}",
+        "Content-Type": "application/json",
+    }
+
+    last_error = None
+    attempt = 0
+    reasoning_enabled = "reasoning_effort" in payload
+
+    while attempt <= REFINE_MAX_RETRIES:
+        try:
+            response = requests.post(
+                url,
+                headers=headers,
+                json=payload,
+                timeout=REFINE_TIMEOUT,
+            )
+        except requests.RequestException as exc:
+            last_error = exc
+            if attempt >= REFINE_MAX_RETRIES:
+                raise GeminiError(
+                    f"تعذر الاتصال بالمزوّد الاحتياطي للتدقيق: {exc}"
+                ) from exc
+            _sleep_backoff(attempt)
+            attempt += 1
+            continue
+
+        status = response.status_code
+
+        if status == 200:
+            return _parse_openai_response(response)
+
+        body = response.text[:500]
+
+        if status in (401, 403):
+            raise GeminiFatalError(
+                "مفتاح المزوّد الاحتياطي للتدقيق غير صالح أو غير مصرح"
+            )
+
+        if status == 404:
+            raise GeminiFatalError(
+                f"موديل التدقيق الاحتياطي غير متاح: {REFINE_FALLBACK_MODEL}"
+            )
+
+        if status in (400, 413):
+            if _looks_auth_error(body):
+                raise GeminiFatalError(
+                    "مفتاح المزوّد الاحتياطي للتدقيق غير صالح أو غير مصرح"
+                )
+
+            if status == 413 or _looks_too_long(body):
+                raise GeminiInputTooLong("رفض المزوّد الاحتياطي النص لطوله")
+
+            if reasoning_enabled:
+                payload.pop("reasoning_effort", None)
+                reasoning_enabled = False
+                continue
+
+            if _looks_model_error(body):
+                raise GeminiFatalError(
+                    f"موديل التدقيق الاحتياطي غير متاح: {REFINE_FALLBACK_MODEL}"
+                )
+
+            raise GeminiError(
+                f"خطأ من المزوّد الاحتياطي (HTTP {status}): {body}"
+            )
+
+        if status == 429:
+            if attempt >= REFINE_MAX_RETRIES:
+                raise GeminiQuotaError(
+                    "تم تجاوز حد استخدام خدمة التدقيق الاحتياطية مؤقتاً"
                 )
             _sleep_backoff(
                 attempt,
@@ -502,7 +767,7 @@ def _post_gemini(prompt, chunk, mode):
         if status in (500, 502, 503, 504):
             if attempt >= REFINE_MAX_RETRIES:
                 raise GeminiError(
-                    f"خدمة التدقيق غير متاحة (HTTP {status})"
+                    f"المزوّد الاحتياطي للتدقيق غير متاح (HTTP {status})"
                 )
             _sleep_backoff(attempt)
             last_error = GeminiError(f"HTTP {status}")
@@ -510,12 +775,38 @@ def _post_gemini(prompt, chunk, mode):
             continue
 
         raise GeminiError(
-            f"خطأ من خدمة التدقيق (HTTP {status}): {body}"
+            f"خطأ من المزوّد الاحتياطي (HTTP {status}): {body}"
         )
 
     raise GeminiError(
-        f"فشل التدقيق بعد عدة محاولات: {last_error}"
+        f"فشل التدقيق الاحتياطي بعد عدة محاولات: {last_error}"
     )
+
+
+def _post_gemini(prompt, chunk, mode, provider_state=None):
+    keys = _gemini_keys()
+    use_fallback = bool(provider_state and provider_state.get("use_fallback"))
+
+    if use_fallback and _fallback_configured():
+        return _post_openai_fallback(prompt, chunk, mode)
+
+    if not keys:
+        if _fallback_configured():
+            return _post_openai_fallback(prompt, chunk, mode)
+        raise GeminiFatalError("GEMINI_API_KEY غير موجود")
+
+    try:
+        return _post_gemini_with_keys(prompt, chunk, mode, keys)
+    except GeminiQuotaError:
+        if not _fallback_configured():
+            raise
+        if provider_state is not None:
+            provider_state["use_fallback"] = True
+        print(
+            f"[REFINE] Gemini quota hit; falling back to {REFINE_FALLBACK_MODEL}",
+            flush=True,
+        )
+        return _post_openai_fallback(prompt, chunk, mode)
 
 
 _DIGITS = str.maketrans(
@@ -583,13 +874,14 @@ def _is_valid(src, output, mode):
     return 0.5 <= ratio <= 2.5
 
 
-def _refine_block(chunk, mode, strict=False):
+def _refine_block(chunk, mode, strict=False, provider_state=None):
     """يدقق قطعة، ويقسّمها تلقائياً إذا رفضها المزوّد أو اقتطعها."""
     try:
         return _post_gemini(
             _build_prompt(chunk, mode, strict),
             chunk,
             mode,
+            provider_state=provider_state,
         )
     except (GeminiInputTooLong, GeminiTruncated) as exc:
         if len(chunk) <= REFINE_MIN_CHUNK_CHARS:
@@ -600,7 +892,7 @@ def _refine_block(chunk, mode, strict=False):
             raise GeminiError("تعذر تقسيم الجزء الطويل") from exc
 
         texts = [
-            _refine_block(piece, mode, strict)
+            _refine_block(piece, mode, strict, provider_state=provider_state)
             for piece in pieces
         ]
         return "\n\n".join(texts)
@@ -627,12 +919,18 @@ def _repair_common_chars(src, output):
     return output
 
 
-def _refine_chunk(chunk, mode):
-    result = _repair_common_chars(chunk, _refine_block(chunk, mode))
+def _refine_chunk(chunk, mode, provider_state=None):
+    result = _repair_common_chars(
+        chunk,
+        _refine_block(chunk, mode, provider_state=provider_state),
+    )
 
     if not _is_valid(chunk, result, mode):
         result = _repair_common_chars(
-            chunk, _refine_block(chunk, mode, strict=True)
+            chunk,
+            _refine_block(
+                chunk, mode, strict=True, provider_state=provider_state
+            ),
         )
 
     if not _is_valid(chunk, result, mode):
@@ -641,9 +939,9 @@ def _refine_chunk(chunk, mode):
     return result
 
 
-def _refine_chunk_safe(index, chunk, mode):
+def _refine_chunk_safe(index, chunk, mode, provider_state=None):
     try:
-        return index, _refine_chunk(chunk, mode), None
+        return index, _refine_chunk(chunk, mode, provider_state=provider_state), None
     except GeminiFatalError:
         raise
     except Exception as exc:
@@ -660,7 +958,7 @@ def refine_document(raw_text, mode="conservative"):
       "issues": قائمة أسباب مختصرة,
     }
     """
-    if not GEMINI_API_KEY:
+    if not _gemini_keys() and not _fallback_configured():
         raise GeminiFatalError("GEMINI_API_KEY غير موجود")
 
     raw_text = (raw_text or "").strip()
@@ -675,10 +973,13 @@ def refine_document(raw_text, mode="conservative"):
     chunks = split_text_smart(raw_text)
     results = [None] * len(chunks)
     workers = min(REFINE_CONCURRENCY, len(chunks))
+    provider_state = {"use_fallback": False}
 
     if workers <= 1:
         for index, chunk in enumerate(chunks, start=1):
-            results[index - 1] = _refine_chunk_safe(index, chunk, mode)
+            results[index - 1] = _refine_chunk_safe(
+                index, chunk, mode, provider_state=provider_state
+            )
 
             print(
                 f"[REFINE {mode}] {index}/{len(chunks)} "
@@ -691,7 +992,13 @@ def refine_document(raw_text, mode="conservative"):
     else:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = {
-                pool.submit(_refine_chunk_safe, index, chunk, mode): index
+                pool.submit(
+                    _refine_chunk_safe,
+                    index,
+                    chunk,
+                    mode,
+                    provider_state,
+                ): index
                 for index, chunk in enumerate(chunks, start=1)
             }
 
