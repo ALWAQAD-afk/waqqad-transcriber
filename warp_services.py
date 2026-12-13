@@ -267,7 +267,7 @@ def ensure_services():
                     f"[WARP] تعذّر تشغيل {key}: {type(e).__name__}: {e}",
                     flush=True,
                 )
-    if state["proxy"]:
-        check_exit_ip()
+    if state["proxy"] and not check_exit_ip():
+        state["proxy"] = False
     print(f"[WARP] الجاهزية: {state}", flush=True)
     return state

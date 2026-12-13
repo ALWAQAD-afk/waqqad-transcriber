@@ -61,6 +61,14 @@ class WarpServicesTests(unittest.TestCase):
                 {"proxy": False, "pot": False},
             )
 
+    def test_ensure_services_disables_proxy_when_exit_ip_fails(self):
+        with mock.patch.dict(os.environ, {"WAQQAD_WARP": "1"}), \
+             mock.patch.object(warp_services, "start_warp_proxy", return_value=True), \
+             mock.patch.object(warp_services, "start_pot_server", return_value=True), \
+             mock.patch.object(warp_services, "check_exit_ip", return_value=None):
+            state = warp_services.ensure_services()
+        self.assertEqual(state, {"proxy": False, "pot": True})
+
 
 class WarpPlanTests(unittest.TestCase):
     def test_warp_plan_starts_without_cookies_and_skips_anon_cookies(self):
