@@ -14,6 +14,7 @@ log = logging.getLogger("db")
 POOL_MIN_SIZE = int(os.environ.get("DATABASE_POOL_MIN", "1"))
 POOL_MAX_SIZE = int(os.environ.get("DATABASE_POOL_MAX", "10"))
 POOL_TIMEOUT = float(os.environ.get("DATABASE_POOL_TIMEOUT", "30.0"))
+POOL_MAX_IDLE = float(os.environ.get("DATABASE_POOL_MAX_IDLE", "180.0"))
 
 _POOLS: dict[str, ConnectionPool] = {}
 
@@ -34,14 +35,25 @@ def get_pool(conninfo: Optional[str] = None) -> ConnectionPool:
         raise RuntimeError("DATABASE_URL is not configured")
 
     if url not in _POOLS:
-        _POOLS[url] = ConnectionPool(
-            conninfo=url,
-            min_size=POOL_MIN_SIZE,
-            max_size=POOL_MAX_SIZE,
-            timeout=POOL_TIMEOUT,
-            open=True,
-            kwargs={"row_factory": dict_row},
-        )
+        pool_kwargs = {
+            "conninfo": url,
+            "min_size": POOL_MIN_SIZE,
+            "max_size": POOL_MAX_SIZE,
+            "timeout": POOL_TIMEOUT,
+            "max_idle": POOL_MAX_IDLE,
+            "open": True,
+            "kwargs": {
+                "row_factory": dict_row,
+                "keepalives": 1,
+                "keepalives_idle": 30,
+                "keepalives_interval": 10,
+                "keepalives_count": 5,
+            },
+        }
+        check_fn = getattr(ConnectionPool, "check_connection", None)
+        if check_fn is not None:
+            pool_kwargs["check"] = check_fn
+        _POOLS[url] = ConnectionPool(**pool_kwargs)
         log.info(
             "Created central PostgreSQL connection pool (min=%s, max=%s)",
             POOL_MIN_SIZE,

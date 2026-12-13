@@ -25,8 +25,11 @@ class FakeConnection:
 
 
 class FakePool:
+    check_connection = staticmethod(lambda conn: None)
+
     def __init__(self, conninfo, **kwargs):
         self.conninfo = conninfo
+        self.init_kwargs = kwargs
         self.closed = False
         self.borrowed = 0
         self.returned = 0
@@ -99,6 +102,14 @@ class DBPoolTests(unittest.TestCase):
             self.assertTrue(pool1.closed)
             self.assertTrue(pool2.closed)
             self.assertEqual(len(db._POOLS), 0)
+
+    def test_pool_configures_health_check_and_keepalives(self):
+        with mock.patch("db.ConnectionPool", side_effect=FakePool) as patched:
+            patched.check_connection = FakePool.check_connection
+            pool = db.get_pool("postgresql://fake/db_resilient")
+            self.assertIs(pool.init_kwargs.get("check"), FakePool.check_connection)
+            self.assertEqual(pool.init_kwargs.get("max_idle"), db.POOL_MAX_IDLE)
+            self.assertEqual(pool.init_kwargs["kwargs"].get("keepalives"), 1)
 
 
 if __name__ == "__main__":
