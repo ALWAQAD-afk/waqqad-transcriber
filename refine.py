@@ -671,17 +671,25 @@ def _post_gemini_with_keys(prompt, chunk, mode, keys):
     )
 
 
-def _post_openai_fallback(prompt, chunk, mode):
+def _post_openai_fallback(prompt, chunk, mode, provider_state=None):
     base_url = REFINE_FALLBACK_BASE_URL.rstrip("/")
     url = f"{base_url}/chat/completions"
     temperature = 0.1 if mode == "conservative" else 0.3
+    max_tokens = _max_tokens_for(chunk)
+    if REFINE_FALLBACK_REASONING_EFFORT:
+        # نماذج الاستدلال مثل SubQ Savant تستهلك reasoning من نفس سقف max_tokens
+        max_tokens = max(16384, max_tokens)
+
     payload = {
         "model": REFINE_FALLBACK_MODEL,
         "messages": [{"role": "user", "content": prompt}],
-        "temperature": temperature,
-        "max_tokens": _max_tokens_for(chunk),
+        "max_tokens": max_tokens,
     }
-    if REFINE_FALLBACK_REASONING_EFFORT:
+    if not (provider_state and provider_state.get("fallback_omit_temperature")):
+        payload["temperature"] = temperature
+    if REFINE_FALLBACK_REASONING_EFFORT and not (
+        provider_state and provider_state.get("fallback_omit_reasoning")
+    ):
         payload["reasoning_effort"] = REFINE_FALLBACK_REASONING_EFFORT
 
     headers = {
@@ -691,7 +699,6 @@ def _post_openai_fallback(prompt, chunk, mode):
 
     last_error = None
     attempt = 0
-    reasoning_enabled = "reasoning_effort" in payload
 
     while attempt <= REFINE_MAX_RETRIES:
         try:
@@ -737,9 +744,25 @@ def _post_openai_fallback(prompt, chunk, mode):
             if status == 413 or _looks_too_long(body):
                 raise GeminiInputTooLong("رفض المزوّد الاحتياطي النص لطوله")
 
-            if reasoning_enabled:
+            lower_body = body.lower()
+            if "temperature" in payload and "temperature" in lower_body:
+                payload.pop("temperature", None)
+                if provider_state is not None:
+                    provider_state["fallback_omit_temperature"] = True
+                continue
+
+            if "reasoning_effort" in payload and (
+                "reasoning" in lower_body or "temperature" not in payload
+            ):
                 payload.pop("reasoning_effort", None)
-                reasoning_enabled = False
+                if provider_state is not None:
+                    provider_state["fallback_omit_reasoning"] = True
+                continue
+
+            if "temperature" in payload:
+                payload.pop("temperature", None)
+                if provider_state is not None:
+                    provider_state["fallback_omit_temperature"] = True
                 continue
 
             if _looks_model_error(body):
@@ -788,11 +811,15 @@ def _post_gemini(prompt, chunk, mode, provider_state=None):
     use_fallback = bool(provider_state and provider_state.get("use_fallback"))
 
     if use_fallback and _fallback_configured():
-        return _post_openai_fallback(prompt, chunk, mode)
+        return _post_openai_fallback(
+            prompt, chunk, mode, provider_state=provider_state
+        )
 
     if not keys:
         if _fallback_configured():
-            return _post_openai_fallback(prompt, chunk, mode)
+            return _post_openai_fallback(
+                prompt, chunk, mode, provider_state=provider_state
+            )
         raise GeminiFatalError("GEMINI_API_KEY غير موجود")
 
     try:
@@ -806,7 +833,9 @@ def _post_gemini(prompt, chunk, mode, provider_state=None):
             f"[REFINE] Gemini quota hit; falling back to {REFINE_FALLBACK_MODEL}",
             flush=True,
         )
-        return _post_openai_fallback(prompt, chunk, mode)
+        return _post_openai_fallback(
+            prompt, chunk, mode, provider_state=provider_state
+        )
 
 
 _DIGITS = str.maketrans(
@@ -1023,6 +1052,10 @@ def refine_document(raw_text, mode="conservative"):
         if error is not None:
             fallbacks += 1
             issues.append(f"الجزء {index}/{len(chunks)}: {error}")
+            print(
+                f"[REFINE {mode}] {index}/{len(chunks)} fallback: {error}",
+                flush=True,
+            )
             text = chunks[index - 1]
         refined_parts.append(text)
 
