@@ -329,6 +329,45 @@ class RefineTests(unittest.TestCase):
         self.assertEqual(seen_urls, ["https://api.subq.ai/v1/chat/completions"])
         self.assertEqual(result["text"], text)
 
+    def test_fallback_strips_unsupported_temperature_keeps_reasoning(self):
+        refine.GEMINI_API_KEY = ""
+        seen_payloads = []
+
+        def fake_post(url, headers, json, timeout):
+            seen_payloads.append(dict(json))
+            if "temperature" in json and json["temperature"] != 1:
+                return FakeResponse(
+                    400,
+                    text='{"error":{"code":"unsupported_value","message":"temperature must be 1"}}',
+                )
+            return FakeResponse(200, openai_ok_payload(extract_chunk(json)))
+
+        text = "\n\n".join([
+            "الفقرة الأولى للاختبار. " * 25,
+            "الفقرة الثانية للاختبار. " * 25,
+        ])
+        with (
+            mock.patch.object(refine, "REFINE_CHUNK_CHARS", 600),
+            mock.patch.object(
+                refine, "REFINE_FALLBACK_BASE_URL", "https://api.subq.ai/v1"
+            ),
+            mock.patch.object(refine, "REFINE_FALLBACK_API_KEY", "subq-key"),
+            mock.patch.object(
+                refine, "REFINE_FALLBACK_MODEL", "subq-savant-1.4"
+            ),
+            mock.patch.object(refine.requests, "post", fake_post),
+        ):
+            result = refine.refine_document(text, "conservative")
+
+        self.assertEqual(result["fallbacks"], 0)
+        # First call rejected temperature; retry and all remaining chunks omit temperature
+        # while preserving reasoning_effort="low" and max_tokens >= 16384.
+        self.assertIn("temperature", seen_payloads[0])
+        for payload in seen_payloads[1:]:
+            self.assertNotIn("temperature", payload)
+            self.assertEqual(payload.get("reasoning_effort"), "low")
+            self.assertGreaterEqual(payload.get("max_tokens", 0), 16384)
+
     def test_fallback_strips_unsupported_reasoning_effort_on_400(self):
         refine.GEMINI_API_KEY = ""
         calls = {"n": 0}
