@@ -21,7 +21,9 @@ class FakeResponse:
 
 
 def prompt_text(payload):
-    return payload["contents"][0]["parts"][0]["text"]
+    if "contents" in payload:
+        return payload["contents"][0]["parts"][0]["text"]
+    return payload["messages"][0]["content"]
 
 
 def extract_chunk(payload):
@@ -38,11 +40,26 @@ def ok_payload(text):
     }
 
 
+def openai_ok_payload(text, finish_reason="stop"):
+    return {
+        "choices": [{
+            "finish_reason": finish_reason,
+            "message": {"role": "assistant", "content": text},
+        }]
+    }
+
+
 class RefineTests(unittest.TestCase):
     def setUp(self):
         self.original_key = refine.GEMINI_API_KEY
         refine.GEMINI_API_KEY = "test-key"
         self.patchers = [
+            mock.patch.object(refine, "GEMINI_API_KEYS", ""),
+            mock.patch.object(refine, "REFINE_FALLBACK_BASE_URL", ""),
+            mock.patch.object(refine, "REFINE_FALLBACK_API_KEY", ""),
+            mock.patch.object(refine, "REFINE_FALLBACK_MODEL", ""),
+            mock.patch.object(refine, "REFINE_FALLBACK_REASONING_EFFORT", "low"),
+            mock.patch.object(refine, "_KEY_OFFSET", 0),
             mock.patch.object(refine, "REFINE_REQUEST_GAP", 0),
             mock.patch.object(refine, "REFINE_MAX_RETRIES", 0),
             mock.patch.object(refine, "REFINE_CONCURRENCY", 1),
@@ -224,6 +241,150 @@ class RefineTests(unittest.TestCase):
         with self.assertRaises(refine.GeminiFatalError):
             refine.refine_document("نص للاختبار.", "conservative")
 
+    # ---------- تعدد المفاتيح والمزوّد الاحتياطي ----------
+
+    def test_gemini_rotates_to_second_key_on_429(self):
+        seen_keys = []
+
+        def fake_post(url, headers, json, timeout):
+            key = headers["x-goog-api-key"]
+            seen_keys.append(key)
+            if key == "key-1":
+                return FakeResponse(429, text="quota")
+            return FakeResponse(200, ok_payload(extract_chunk(json)))
+
+        refine.GEMINI_API_KEY = "key-1"
+        with mock.patch.object(refine, "GEMINI_API_KEYS", "key-2,key-3"):
+            with mock.patch.object(refine.requests, "post", fake_post):
+                text = "نص قصير للاختبار."
+                result = refine.refine_document(text, "conservative")
+
+        self.assertEqual(seen_keys, ["key-1", "key-2"])
+        self.assertEqual(result["text"], text)
+        self.assertEqual(result["fallbacks"], 0)
+
+    def test_quota_falls_back_to_openai_compatible_provider(self):
+        calls = []
+
+        def fake_post(url, headers, json, timeout):
+            calls.append((url, headers, json))
+            if "generativelanguage.googleapis.com" in url:
+                return FakeResponse(429, text="quota")
+            return FakeResponse(200, openai_ok_payload(extract_chunk(json)))
+
+        text = "\n\n".join([
+            "الفقرة الأولى للاختبار. " * 25,
+            "الفقرة الثانية للاختبار. " * 25,
+        ])
+        with (
+            mock.patch.object(refine, "REFINE_CHUNK_CHARS", 600),
+            mock.patch.object(
+                refine, "REFINE_FALLBACK_BASE_URL", "https://api.subq.ai/v1"
+            ),
+            mock.patch.object(refine, "REFINE_FALLBACK_API_KEY", "subq-key"),
+            mock.patch.object(
+                refine, "REFINE_FALLBACK_MODEL", "subq-savant-1.4"
+            ),
+            mock.patch.object(refine.requests, "post", fake_post),
+        ):
+            result = refine.refine_document(text, "conservative")
+
+        self.assertEqual(result["fallbacks"], 0)
+        self.assertEqual(
+            re.sub(r"\s+", "", result["text"]),
+            re.sub(r"\s+", "", text),
+        )
+        # First chunk hits Gemini once, then switches to SubQ for chunk 1 and chunk 2 directly
+        gemini_calls = [
+            c for c in calls if "generativelanguage.googleapis.com" in c[0]
+        ]
+        subq_calls = [c for c in calls if "api.subq.ai/v1/chat/completions" in c[0]]
+        self.assertEqual(len(gemini_calls), 1)
+        self.assertEqual(len(subq_calls), result["chunks"])
+        self.assertEqual(subq_calls[0][1]["Authorization"], "Bearer subq-key")
+        self.assertEqual(subq_calls[0][2]["model"], "subq-savant-1.4")
+        self.assertEqual(subq_calls[0][2]["reasoning_effort"], "low")
+
+    def test_fallback_only_mode_works_without_gemini_key(self):
+        refine.GEMINI_API_KEY = ""
+        seen_urls = []
+
+        def fake_post(url, headers, json, timeout):
+            seen_urls.append(url)
+            return FakeResponse(200, openai_ok_payload(extract_chunk(json)))
+
+        text = "نص عربي قصير للاختبار المباشر."
+        with (
+            mock.patch.object(
+                refine, "REFINE_FALLBACK_BASE_URL", "https://api.subq.ai/v1/"
+            ),
+            mock.patch.object(refine, "REFINE_FALLBACK_API_KEY", "subq-key"),
+            mock.patch.object(
+                refine, "REFINE_FALLBACK_MODEL", "subq-savant-1.4"
+            ),
+            mock.patch.object(refine.requests, "post", fake_post),
+        ):
+            result = refine.refine_document(text, "conservative")
+
+        self.assertEqual(seen_urls, ["https://api.subq.ai/v1/chat/completions"])
+        self.assertEqual(result["text"], text)
+
+    def test_fallback_strips_unsupported_reasoning_effort_on_400(self):
+        refine.GEMINI_API_KEY = ""
+        calls = {"n": 0}
+
+        def fake_post(url, headers, json, timeout):
+            calls["n"] += 1
+            if "reasoning_effort" in json:
+                return FakeResponse(
+                    400, text="Unknown parameter: reasoning_effort"
+                )
+            return FakeResponse(200, openai_ok_payload(extract_chunk(json)))
+
+        text = "نص للاختبار."
+        with (
+            mock.patch.object(
+                refine, "REFINE_FALLBACK_BASE_URL", "https://api.example.com/v1"
+            ),
+            mock.patch.object(refine, "REFINE_FALLBACK_API_KEY", "k"),
+            mock.patch.object(refine, "REFINE_FALLBACK_MODEL", "model-x"),
+            mock.patch.object(refine.requests, "post", fake_post),
+        ):
+            result = refine.refine_document(text, "conservative")
+
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(result["text"], text)
+
+    def test_fallback_truncated_response_is_split_and_retried(self):
+        refine.GEMINI_API_KEY = ""
+
+        def fake_post(url, headers, json, timeout):
+            chunk = extract_chunk(json)
+            if len(chunk) > 700:
+                return FakeResponse(
+                    200, openai_ok_payload("", finish_reason="length")
+                )
+            return FakeResponse(200, openai_ok_payload(chunk))
+
+        text = ("عبارة للاختبار. " * 150).strip()
+        with (
+            mock.patch.object(
+                refine, "REFINE_FALLBACK_BASE_URL", "https://api.subq.ai/v1"
+            ),
+            mock.patch.object(refine, "REFINE_FALLBACK_API_KEY", "subq-key"),
+            mock.patch.object(
+                refine, "REFINE_FALLBACK_MODEL", "subq-savant-1.4"
+            ),
+            mock.patch.object(refine.requests, "post", fake_post),
+        ):
+            result = refine.refine_document(text, "conservative")
+
+        self.assertEqual(result["fallbacks"], 0)
+        self.assertEqual(
+            re.sub(r"\s+", "", result["text"]),
+            re.sub(r"\s+", "", text),
+        )
+
     # ---------- تنظيف المخرجات ----------
 
     def test_clean_output_removes_fences_and_label(self):
@@ -297,9 +458,12 @@ class RefineTests(unittest.TestCase):
                 state["active"] -= 1
             return FakeResponse(200, ok_payload(chunk))
 
-        with mock.patch.object(refine, "REFINE_CONCURRENCY", 3):
-            with mock.patch.object(refine.requests, "post", fake_post):
-                result = refine.refine_document(text, "conservative")
+        with (
+            mock.patch.object(refine, "REFINE_CHUNK_CHARS", 3500),
+            mock.patch.object(refine, "REFINE_CONCURRENCY", 3),
+            mock.patch.object(refine.requests, "post", fake_post),
+        ):
+            result = refine.refine_document(text, "conservative")
 
         def compact(value):
             return re.sub(r"\s+", "", value)
