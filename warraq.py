@@ -34,7 +34,8 @@ logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("alwarraq")
 
 # Reuse HTTPS/TLS connections to Telegram instead of reconnecting every request.
-HTTP = requests.Session()
+import http_pool
+HTTP = http_pool.configure_session(requests.Session())
 
 from db import get_pool
 
