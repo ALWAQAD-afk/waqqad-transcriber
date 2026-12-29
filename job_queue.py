@@ -13,7 +13,7 @@ import os
 import threading
 import time
 from collections import Counter, deque
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Dict, List
 
 log = logging.getLogger("job_queue")
 
@@ -29,27 +29,31 @@ _STARTED = False
 _STOPPING = False
 _V_SYSTEM: float = 0.0
 _USER_VIRTUAL_TIME: Dict[Any, float] = {}
+_UID_ACTIVE_COUNT: Counter = Counter()
+
+
+def _task_sort_key(task: Dict[str, Any]):
+    return (task.get("virtual_time", 0.0), task.get("enqueued_at", 0.0))
 
 
 def _get_fair_order_of_waiting() -> List[str]:
-    """
-    ترتيب المهام المنتظرة حالياً وفق خوارزمية الجدولة العادلة.
-    """
+    """ترتيب المهام المنتظرة حالياً وفق خوارزمية الجدولة العادلة."""
     if not _WAITING_TASKS:
         return []
 
     # إذا كانت المهام تحتوي على virtual_time محسوب
     if all("virtual_time" in t for t in _WAITING_TASKS):
-        sorted_tasks = sorted(
-            _WAITING_TASKS,
-            key=lambda t: (t.get("virtual_time", 0.0), t.get("enqueued_at", 0.0))
-        )
-        return [t["job_id"] for t in sorted_tasks]
+        return [
+            t["job_id"]
+            for t in sorted(_WAITING_TASKS, key=_task_sort_key)
+        ]
 
     # محاكاة احتياطية في حال إضافة مهام يدوياً دون virtual_time
     pending = list(_WAITING_TASKS)
     running_counts = Counter(
-        info["user_id"] for info in _RUNNING.values() if info.get("user_id") is not None
+        info["user_id"]
+        for info in _RUNNING.values()
+        if info.get("user_id") is not None
     )
 
     ordered = []
@@ -73,6 +77,23 @@ def _get_fair_order_of_waiting() -> List[str]:
     return ordered
 
 
+def _pop_next_waiting_task() -> Dict[str, Any]:
+    """استخراج المهمة الأعلى أولوية دون فرز كامل للقائمة في المسار الساخن."""
+    if all("virtual_time" in t for t in _WAITING_TASKS):
+        best_idx = min(
+            range(len(_WAITING_TASKS)),
+            key=lambda i: _task_sort_key(_WAITING_TASKS[i]),
+        )
+        return _WAITING_TASKS.pop(best_idx)
+
+    fair_order = _get_fair_order_of_waiting()
+    next_job_id = fair_order[0]
+    for idx, task in enumerate(_WAITING_TASKS):
+        if task["job_id"] == next_job_id:
+            return _WAITING_TASKS.pop(idx)
+    return _WAITING_TASKS.pop(0)
+
+
 def start():
     """تشغيل عمال الطابور مرة واحدة (Lazy & Thread-safe)."""
     global _STARTED
@@ -91,8 +112,7 @@ def start():
 
 
 def enqueue(job_id, fn, *args, user_id=None, **kwargs):
-    """
-    إضافة مهمة إلى الطابور العادل، وإرجاع ترتيبها المتوقع (1 = التالي).
+    """إضافة مهمة إلى الطابور العادل، وإرجاع ترتيبها المتوقع (1 = التالي).
 
     معلمة user_id اختيارية: تُستخدم للموازنة العادلة بين المستخدمين.
     """
@@ -100,17 +120,16 @@ def enqueue(job_id, fn, *args, user_id=None, **kwargs):
     now = time.time()
     with _LOCK:
         uid = str(user_id) if user_id is not None else f"_anon_{job_id}"
-        has_active = any(t.get("uid") == uid for t in _WAITING_TASKS) or any(
-            info.get("uid") == uid for info in _RUNNING.values()
-        )
+        has_active = _UID_ACTIVE_COUNT.get(uid, 0) > 0
         if has_active:
             v_time = _USER_VIRTUAL_TIME.get(uid, _V_SYSTEM) + 1.0
         else:
             v_time = _V_SYSTEM + 1.0
 
         _USER_VIRTUAL_TIME[uid] = v_time
+        _UID_ACTIVE_COUNT[uid] += 1
 
-        _WAITING_TASKS.append({
+        task = {
             "job_id": job_id,
             "user_id": user_id,
             "uid": uid,
@@ -119,9 +138,20 @@ def enqueue(job_id, fn, *args, user_id=None, **kwargs):
             "kwargs": kwargs,
             "enqueued_at": now,
             "virtual_time": v_time,
-        })
-        order = _get_fair_order_of_waiting()
-        pos = order.index(job_id) + 1 if job_id in order else len(_WAITING_TASKS)
+        }
+        _WAITING_TASKS.append(task)
+
+        # حساب الموضع بـ O(N) بدون فرز القائمة كاملة في المسار الساخن.
+        if all("virtual_time" in t for t in _WAITING_TASKS):
+            my_key = (v_time, now)
+            pos = 1 + sum(
+                1 for t in _WAITING_TASKS
+                if t is not task and _task_sort_key(t) < my_key
+            )
+        else:
+            order = _get_fair_order_of_waiting()
+            pos = order.index(job_id) + 1 if job_id in order else len(_WAITING_TASKS)
+
         _CONDITION.notify()
     return pos
 
@@ -136,10 +166,7 @@ def _worker():
             if _STOPPING and not _WAITING_TASKS:
                 break
 
-            fair_order = _get_fair_order_of_waiting()
-            next_job_id = fair_order[0]
-            selected_task = next(t for t in _WAITING_TASKS if t["job_id"] == next_job_id)
-            _WAITING_TASKS.remove(selected_task)
+            selected_task = _pop_next_waiting_task()
 
             job_id = selected_task["job_id"]
             user_id = selected_task["user_id"]
@@ -167,11 +194,12 @@ def _worker():
                 _RUNNING.pop(job_id, None)
                 _DURATIONS.append(time.time() - started_at)
                 if uid is not None:
-                    has_remaining = any(t.get("uid") == uid for t in _WAITING_TASKS) or any(
-                        info.get("uid") == uid for info in _RUNNING.values()
-                    )
-                    if not has_remaining:
+                    remaining = _UID_ACTIVE_COUNT.get(uid, 0) - 1
+                    if remaining <= 0:
+                        _UID_ACTIVE_COUNT.pop(uid, None)
                         _USER_VIRTUAL_TIME.pop(uid, None)
+                    else:
+                        _UID_ACTIVE_COUNT[uid] = remaining
 
 
 def position(job_id):
@@ -254,5 +282,6 @@ def _reset_state_for_tests():
         _RUNNING.clear()
         _DURATIONS.clear()
         _USER_VIRTUAL_TIME.clear()
+        _UID_ACTIVE_COUNT.clear()
         _V_SYSTEM = 0.0
         _STARTED = False

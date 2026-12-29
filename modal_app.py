@@ -193,12 +193,6 @@ def process_job(payload: dict[str, Any]) -> dict[str, Any]:
     os.environ.setdefault("TMPDIR", "/tmp")
 
     import app as waqqad
-    import warp_services
-
-    # تشغيل wireproxy وbgutil-pot في الخلفية مسبقًا (آمن إن كانا يعملان).
-    # فشلهما لا يوقف المهمة؛ التنزيل يتراجع إلى المسارات الاحتياطية.
-    if os.environ.get("WAQQAD_WARP", "1").strip() not in {"0", "false", "no"}:
-        warp_services.ensure_services()
 
     job_id = str(payload.get("job_id") or "").strip()
     kind = str(payload.get("kind") or "").strip()
@@ -208,12 +202,23 @@ def process_job(payload: dict[str, Any]) -> dict[str, Any]:
     }:
         raise ValueError(f"Invalid Modal job payload: {payload!r}")
 
+    # تشغيل wireproxy وbgutil-pot فقط لمهام الروابط (url): مهام الرفع
+    # والبوت وإنهاء Deepgram لا تحتاج يوتيوب، فيُوفّر 2-8 ثوانٍ وذاكرة
+    # عمليتين خلفيتين في كل مهمة غير رابط.
+    if (
+        kind == "url"
+        and os.environ.get("WAQQAD_WARP", "1").strip() not in {"0", "false", "no"}
+    ):
+        import warp_services
+        warp_services.ensure_services()
+
     try:
         if kind == "upload":
-            file_bytes = payload.get("file_bytes")
+            file_bytes = payload.pop("file_bytes", None)
             if not isinstance(file_bytes, (bytes, bytearray)):
                 raise ValueError("upload payload is missing file_bytes")
 
+            file_size = len(file_bytes)
             filename = waqqad._safe_upload_name(
                 payload.get("filename") or "upload"
             )
@@ -221,11 +226,13 @@ def process_job(payload: dict[str, Any]) -> dict[str, Any]:
                 waqqad.get_work_dir(job_id) / "original" / filename
             )
             destination.parent.mkdir(parents=True, exist_ok=True)
-            destination.write_bytes(bytes(file_bytes))
+            destination.write_bytes(file_bytes)
+            # تحرير ذاكرة الملف فور الكتابة للقرص قبل ffmpeg وCohere.
+            del file_bytes
             waqqad.update_job(
                 job_id,
                 stage="processing",
-                file_size_bytes=len(file_bytes),
+                file_size_bytes=file_size,
             )
             waqqad.process_transcription_job(job_id, destination)
 

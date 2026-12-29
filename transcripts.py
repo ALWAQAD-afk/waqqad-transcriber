@@ -29,6 +29,7 @@ KINDS = ("raw", "conservative", "liberal", "summary")
 _DIACRITICS_RE = re.compile(
     "[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED\u0640]"
 )
+_WS_RE = re.compile(r"\s+")
 
 _NORMALIZE_MAP = str.maketrans({
     "أ": "ا",
@@ -53,7 +54,7 @@ def normalize_arabic(text):
     text = _DIACRITICS_RE.sub("", text)
     text = text.translate(_NORMALIZE_MAP)
     text = text.lower()
-    return re.sub(r"\s+", " ", text).strip()
+    return _WS_RE.sub(" ", text).strip()
 
 
 def search_variants(token):
@@ -150,10 +151,10 @@ def _backfill_normalized(limit=500):
                 """, (limit,))
                 rows = cur.fetchall()
 
-                for row in rows:
-                    cur.execute(
+                if rows:
+                    cur.executemany(
                         "UPDATE transcripts SET content_norm = %s WHERE id = %s",
-                        (normalize_arabic(row["content"]), row["id"]),
+                        [(normalize_arabic(row["content"]), row["id"]) for row in rows],
                     )
             conn.commit()
 
