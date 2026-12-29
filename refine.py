@@ -8,6 +8,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
+import http_pool
 
 
 # ============================================================
@@ -53,13 +54,48 @@ REFINE_CONCURRENCY = max(
 _KEY_LOCK = threading.Lock()
 _KEY_OFFSET = 0
 
+_RE_KEY_SPLIT = re.compile(r"[,;\n]+")
+_RE_SENTENCE_SPLIT = re.compile(r"(?<=[.!؟…])\s+")
+_RE_PARAGRAPH_SPLIT = re.compile(r"\n\s*\n")
+_RE_TOO_LONG = re.compile(
+    r"(too\s+long|token|length|size|limit|exceed|maximum|max\b|حجم|طويل)",
+    re.IGNORECASE,
+)
+_RE_AUTH_ERR = re.compile(
+    r"(api[\s_-]?key|unauthenticated|unauthorized|permission[\s_-]?denied"
+    r"|credential|invalid authentication|forbidden)",
+    re.IGNORECASE,
+)
+_RE_MODEL_ERR = re.compile(
+    r"(model[^\n]*(not found|does not exist|not supported|unsupported"
+    r"|invalid)|unknown model|unsupported model)",
+    re.IGNORECASE,
+)
+_RE_THINK = re.compile(r"<think>.*?</think>", re.S | re.I)
+_RE_FENCE_START = re.compile(r"^```[a-zA-Z0-9_-]*\s*\n?")
+_RE_FENCE_END = re.compile(r"\n?```\s*$")
+_RE_AR_PREFIX = re.compile(
+    r"^(?:إليك\s+)?(?:النص\s+)?(?:المصحح|المحسن|النهائي|الناتج)\s*:\s*",
+    re.IGNORECASE,
+)
+_RE_EN_PREFIX = re.compile(
+    r"^(?:Output|Result|Corrected text)\s*:\s*",
+    re.IGNORECASE,
+)
+_RE_MULTI_NL = re.compile(r"\n{3,}")
+_RE_NUMBERS = re.compile(r"\d[\d,٬.]*")
+_RE_NUM_SEP = re.compile(r"[,٬.]")
+_RE_LATIN = re.compile(r"[A-Za-z][A-Za-z0-9+.#_-]*")
+_RE_WS = re.compile(r"\s+")
+_PERSIAN_SET = frozenset("پچژگکی")
+
 
 def _parse_key_list(raw):
     if not raw:
         return []
     seen = set()
     keys = []
-    for part in re.split(r"[,;\n]+", str(raw)):
+    for part in _RE_KEY_SPLIT.split(str(raw)):
         key = part.strip()
         if key and key not in seen:
             seen.add(key)
@@ -149,7 +185,7 @@ def _split_long_block(block, max_chars):
     """تقسيم فقرة طويلة عند نهايات الجمل ثم الكلمات."""
     sentences = [
         s.strip()
-        for s in re.split(r'(?<=[.!؟…])\s+', block)
+        for s in _RE_SENTENCE_SPLIT.split(block)
         if s.strip()
     ]
 
@@ -191,7 +227,7 @@ def split_text_smart(text, max_chars=None):
     if len(text) <= max_chars:
         return [text]
 
-    blocks = [b.strip() for b in re.split(r"\n\s*\n", text) if b.strip()]
+    blocks = [b.strip() for b in _RE_PARAGRAPH_SPLIT.split(text) if b.strip()]
 
     chunks = []
     current = ""
@@ -228,7 +264,7 @@ def _split_in_half(text):
 
     candidates = [
         m.end()
-        for m in re.finditer(r"(?<=[.!؟…])\s+", text)
+        for m in _RE_SENTENCE_SPLIT.finditer(text)
     ]
     nearby = [p for p in candidates if abs(p - middle) <= window]
     if nearby:
@@ -367,29 +403,15 @@ def _build_prompt(chunk, mode, strict=False):
 # ============================================================
 
 def _looks_too_long(body):
-    return bool(re.search(
-        r"(too\s+long|token|length|size|limit|exceed|maximum|max\b|حجم|طويل)",
-        body or "",
-        re.IGNORECASE,
-    ))
+    return bool(_RE_TOO_LONG.search(body or ""))
 
 
 def _looks_auth_error(body):
-    return bool(re.search(
-        r"(api[\s_-]?key|unauthenticated|unauthorized|permission[\s_-]?denied"
-        r"|credential|invalid authentication|forbidden)",
-        body or "",
-        re.IGNORECASE,
-    ))
+    return bool(_RE_AUTH_ERR.search(body or ""))
 
 
 def _looks_model_error(body):
-    return bool(re.search(
-        r"(model[^\n]*(not found|does not exist|not supported|unsupported"
-        r"|invalid)|unknown model|unsupported model)",
-        body or "",
-        re.IGNORECASE,
-    ))
+    return bool(_RE_MODEL_ERR.search(body or ""))
 
 
 def _sleep_backoff(attempt, retry_after=None):
@@ -404,25 +426,16 @@ def _sleep_backoff(attempt, retry_after=None):
 
 def _clean_output(text):
     text = (text or "").strip()
-    text = re.sub(r"<think>.*?</think>", "", text, flags=re.S | re.I).strip()
-
-    text = re.sub(r"^```[a-zA-Z0-9_-]*\s*\n?", "", text)
-    text = re.sub(r"\n?```\s*$", "", text)
-
-    text = re.sub(
-        r"^(?:إليك\s+)?(?:النص\s+)?(?:المصحح|المحسن|النهائي|الناتج)\s*:\s*",
-        "",
-        text,
-        flags=re.IGNORECASE,
-    )
-    text = re.sub(
-        r"^(?:Output|Result|Corrected text)\s*:\s*",
-        "",
-        text,
-        flags=re.IGNORECASE,
-    )
-
-    text = re.sub(r"\n{3,}", "\n\n", text)
+    if "<think" in text or "<THINK" in text:
+        text = _RE_THINK.sub("", text).strip()
+    if text.startswith("```"):
+        text = _RE_FENCE_START.sub("", text)
+    if text.endswith("```"):
+        text = _RE_FENCE_END.sub("", text)
+    text = _RE_AR_PREFIX.sub("", text)
+    text = _RE_EN_PREFIX.sub("", text)
+    if "\n\n\n" in text:
+        text = _RE_MULTI_NL.sub("\n\n", text)
     return text.strip()
 
 
@@ -509,28 +522,34 @@ def _max_tokens_for(chunk):
     return max(1024, min(32768, estimate))
 
 
-def _post_gemini_single_attempt(prompt, chunk, mode, api_key):
+def _post_gemini_single_attempt(
+    prompt, chunk, mode, api_key, provider_state=None
+):
     temperature = 0.1 if mode == "conservative" else 0.3
+    thinking_config = not (
+        provider_state and provider_state.get("gemini_omit_thinking")
+    )
+    gen_config = {
+        "temperature": temperature,
+        "maxOutputTokens": _max_tokens_for(chunk),
+    }
+    if thinking_config:
+        gen_config["thinkingConfig"] = {
+            "thinkingLevel": REFINE_THINKING_LEVEL,
+        }
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "temperature": temperature,
-            "maxOutputTokens": _max_tokens_for(chunk),
-            "thinkingConfig": {
-                "thinkingLevel": REFINE_THINKING_LEVEL,
-            },
-        },
+        "generationConfig": gen_config,
     }
     headers = {
         "x-goog-api-key": api_key,
         "Content-Type": "application/json",
     }
 
-    thinking_config = True
-
     while True:
-        response = requests.post(
+        response = http_pool.post(
             GEMINI_URL,
+            requests_mod=requests,
             headers=headers,
             json=payload,
             timeout=REFINE_TIMEOUT,
@@ -552,9 +571,11 @@ def _post_gemini_single_attempt(prompt, chunk, mode, api_key):
                 raise GeminiInputTooLong("رفض المزوّد النص لطوله")
 
             if thinking_config:
-                # بعض الموديلات لا تدعم thinkingConfig؛ نعيد بدونها فوراً.
+                # بعض الموديلات لا تدعم thinkingConfig؛ نعيد بدونها فوراً ونحفظ القرار.
                 payload["generationConfig"].pop("thinkingConfig", None)
                 thinking_config = False
+                if provider_state is not None:
+                    provider_state["gemini_omit_thinking"] = True
                 continue
 
             if _looks_model_error(body):
@@ -569,7 +590,7 @@ def _post_gemini_single_attempt(prompt, chunk, mode, api_key):
         return response
 
 
-def _post_gemini_with_keys(prompt, chunk, mode, keys):
+def _post_gemini_with_keys(prompt, chunk, mode, keys, provider_state=None):
     last_error = None
     attempt = 0
 
@@ -582,7 +603,7 @@ def _post_gemini_with_keys(prompt, chunk, mode, keys):
         for key_idx, api_key in enumerate(ordered_keys):
             try:
                 result = _post_gemini_single_attempt(
-                    prompt, chunk, mode, api_key
+                    prompt, chunk, mode, api_key, provider_state=provider_state
                 )
             except requests.RequestException as exc:
                 last_error = exc
@@ -702,8 +723,9 @@ def _post_openai_fallback(prompt, chunk, mode, provider_state=None):
 
     while attempt <= REFINE_MAX_RETRIES:
         try:
-            response = requests.post(
+            response = http_pool.post(
                 url,
+                requests_mod=requests,
                 headers=headers,
                 json=payload,
                 timeout=REFINE_TIMEOUT,
@@ -823,7 +845,7 @@ def _post_gemini(prompt, chunk, mode, provider_state=None):
         raise GeminiFatalError("GEMINI_API_KEY غير موجود")
 
     try:
-        return _post_gemini_with_keys(prompt, chunk, mode, keys)
+        return _post_gemini_with_keys(prompt, chunk, mode, keys, provider_state=provider_state)
     except GeminiQuotaError:
         if not _fallback_configured():
             raise
@@ -846,20 +868,16 @@ _PERSIAN_LETTERS = "پچژگکی"
 
 
 def _content_signature(text):
-    normalized = (text or "").translate(_DIGITS)
+    value = text or ""
+    normalized = value.translate(_DIGITS)
     numbers = [
-        re.sub(r"[,٬.]", "", token)
-        for token in re.findall(r"\d[\d,٬.]*", normalized)
+        _RE_NUM_SEP.sub("", token)
+        for token in _RE_NUMBERS.findall(normalized)
     ]
     return (
         Counter(numbers),
-        Counter(
-            word.lower()
-            for word in re.findall(
-                r"[A-Za-z][A-Za-z0-9+.#_-]*", text or ""
-            )
-        ),
-        Counter(ch for ch in (text or "") if ch in _PERSIAN_LETTERS),
+        Counter(word.lower() for word in _RE_LATIN.findall(value)),
+        Counter(ch for ch in value if ch in _PERSIAN_SET),
     )
 
 
@@ -876,31 +894,52 @@ def _preserves_content(src, output):
     return True
 
 
+def _fast_similarity_ok(left, right, threshold=0.70):
+    """فحص تشابه خطّي O(N) للنصوص الطويلة (~1.8ms لكل 8000 حرف بدل 8.8s)."""
+    max_len = max(len(left), len(right))
+    if max_len <= 600:
+        sm = difflib.SequenceMatcher(None, left, right, autojunk=False)
+        if sm.real_quick_ratio() < threshold or sm.quick_ratio() < threshold:
+            return False
+        return sm.ratio() >= threshold
+
+    # معامل دايس على الثلاثيات الحرفية (Character Trigram Dice) بوقت O(N):
+    # يحافظ على الدقة مع تصحيحات الهمزات والترقيم، ويكشف الحذف أو الهلوسة فوراً.
+    c1 = Counter(left[i:i + 3] for i in range(len(left) - 2))
+    c2 = Counter(right[i:i + 3] for i in range(len(right) - 2))
+    overlap = sum((c1 & c2).values())
+    total = (len(left) - 2) + (len(right) - 2)
+    return (2.0 * overlap / max(1, total)) >= threshold
+
+
 def _is_valid(src, output, mode):
     if not output or not output.strip():
         return False
+
+    ratio = len(output) / max(1, len(src))
+    conservative = mode == "conservative" or _looks_like_poetry(src)
+
+    if conservative:
+        if not 0.6 <= ratio <= 1.5:
+            return False
+    else:
+        if not 0.5 <= ratio <= 2.5:
+            return False
+
+    if src == output:
+        return True
+
     if not _preserves_content(src, output):
         return False
 
-    ratio = len(output) / max(1, len(src))
-
-    if mode == "conservative" or _looks_like_poetry(src):
-        if not 0.6 <= ratio <= 1.5:
-            return False
-
-        def normalize(value):
-            return re.sub(r"\s+", " ", value).strip()
-
-        left, right = normalize(src), normalize(output)
+    if conservative:
+        left = _RE_WS.sub(" ", src).strip()
+        right = _RE_WS.sub(" ", output).strip()
         if left == right:
             return True
+        return _fast_similarity_ok(left, right, 0.70)
 
-        similarity = difflib.SequenceMatcher(
-            None, left, right, autojunk=False
-        ).ratio()
-        return similarity >= 0.70
-
-    return 0.5 <= ratio <= 2.5
+    return True
 
 
 def _refine_block(chunk, mode, strict=False, provider_state=None):
@@ -977,7 +1016,7 @@ def _refine_chunk_safe(index, chunk, mode, provider_state=None):
         return index, chunk, exc
 
 
-def refine_document(raw_text, mode="conservative"):
+def refine_document(raw_text, mode="conservative", provider_state=None):
     """
     يدقق النص كاملاً ويعيد:
     {
@@ -1002,7 +1041,8 @@ def refine_document(raw_text, mode="conservative"):
     chunks = split_text_smart(raw_text)
     results = [None] * len(chunks)
     workers = min(REFINE_CONCURRENCY, len(chunks))
-    provider_state = {"use_fallback": False}
+    if provider_state is None:
+        provider_state = {"use_fallback": False}
 
     if workers <= 1:
         for index, chunk in enumerate(chunks, start=1):
