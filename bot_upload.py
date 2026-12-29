@@ -1,6 +1,6 @@
 """استقبال الملفات الصوتية المرسلة إلى البوت مباشرة.
 
-تليجرام يقبل أن يرسل المستخدم أي ملف إلى البوت، لكن البوت لا يستطيع
+تيليجرام يقبل أن يرسل المستخدم أي ملف إلى البوت، لكن البوت لا يستطيع
 تنزيل ما يتجاوز 20MB عبر getFile. لذلك نتحقق من الحجم قبل التنزيل،
 ونتعامل مع الحد برسالة واضحة وبديل عملي بدل رفض جاف.
 
@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 
 import requests
+import http_pool
 
 log = logging.getLogger("bot_upload")
 
@@ -148,7 +149,10 @@ def download_telegram_file(
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
 
-    session = requests.Session()
+    # إعادة استخدام الجلسة المشتركة في الإنتاج لتفادي مصافحة TLS جديدة لكل ملف،
+    # مع احترام أي mock على bot_upload.requests.Session في الاختبارات.
+    ephemeral_session = http_pool.is_session_mocked(requests)
+    session = requests.Session() if ephemeral_session else http_pool.get_session()
 
     try:
         response = session.get(
@@ -207,4 +211,5 @@ def download_telegram_file(
         destination.unlink(missing_ok=True)
         raise DownloadFailed(str(exc)) from exc
     finally:
-        session.close()
+        if ephemeral_session:
+            session.close()

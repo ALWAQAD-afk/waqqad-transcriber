@@ -24,6 +24,7 @@ from pathlib import Path
 from urllib.parse import unquote, urljoin, urlparse
 
 import requests
+import http_pool
 
 import warp_services
 
@@ -186,8 +187,9 @@ def _open_stream(url):
     for _ in range(MAX_REDIRECTS + 1):
         _validate_url(current)
         try:
-            response = requests.get(
+            response = http_pool.get(
                 current,
+                requests_mod=requests,
                 stream=True,
                 allow_redirects=False,
                 timeout=DOWNLOAD_TIMEOUT,
@@ -813,9 +815,14 @@ def _youtube_options(
         options["postprocessors"] = [{
             "key": "FFmpegExtractAudio",
             "preferredcodec": "mp3",
-            "preferredquality": "64",
+            "preferredquality": "32",
         }]
-        options["postprocessor_args"] = ["-threads", "1"]
+        options["postprocessor_args"] = [
+            "-threads", "0",
+            "-ac", "1",
+            "-ar", "16000",
+            "-compression_level", "7",
+        ]
 
     if cookies_file:
         options["cookiefile"] = str(cookies_file)
@@ -1042,8 +1049,9 @@ def youtube_cookie_status(cookies_text, timeout=20):
         return "لا توجد كوكيز صالحة الشكل"
 
     try:
-        response = requests.get(
+        response = http_pool.get(
             "https://www.youtube.com/",
+            requests_mod=requests,
             cookies=cookies,
             timeout=timeout,
             headers={

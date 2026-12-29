@@ -20,6 +20,7 @@ import re
 import shutil
 import socket
 import subprocess
+import concurrent.futures
 import threading
 import time
 from pathlib import Path
@@ -44,6 +45,18 @@ DEFAULT_WARP_ENDPOINTS = (
 
 _LOCK = threading.Lock()
 _PROCESSES = {}
+_EXIT_IP_CACHE = {"ip": None, "checked_at": 0.0}
+_EXIT_IP_TTL = float(os.environ.get("WARP_EXIT_IP_TTL", "60") or 60)
+
+_RE_IPV6_LINE = re.compile(
+    r"^(\s*(?:Address|AllowedIPs|DNS)\s*=\s*)(.+)$",
+    flags=re.IGNORECASE,
+)
+_RE_ENDPOINT_LINE = re.compile(
+    r"^(\s*Endpoint\s*=\s*)(.+)$",
+    flags=re.IGNORECASE,
+)
+_RE_SOCKS_SECTION = re.compile(r"(?ms)^\[Socks5\]\s*.*?(?=^\[|\Z)")
 
 
 def warp_enabled():
@@ -66,12 +79,17 @@ def port_open(host, port, timeout=0.5):
 
 def _wait_port(host, port, timeout, process=None):
     deadline = time.monotonic() + timeout
+    delay = 0.02
     while time.monotonic() < deadline:
         if port_open(host, port):
             return True
         if process is not None and process.poll() is not None:
             return False
-        time.sleep(0.25)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(delay, remaining))
+        delay = min(0.25, delay * 2.0)
     return port_open(host, port)
 
 
@@ -79,11 +97,7 @@ def strip_ipv6(profile_text):
     """يحذف عناوين IPv6 من Address وAllowedIPs وDNS لفرض IPv4 فقط (0.0.0.0/0)."""
     cleaned = []
     for raw_line in (profile_text or "").splitlines():
-        match = re.match(
-            r"^(\s*(?:Address|AllowedIPs|DNS)\s*=\s*)(.+)$",
-            raw_line,
-            flags=re.IGNORECASE,
-        )
+        match = _RE_IPV6_LINE.match(raw_line)
         if not match:
             cleaned.append(raw_line)
             continue
@@ -128,9 +142,7 @@ def pin_endpoint_ipv4(profile_text, endpoint_override=None):
     """يستبدل سطر Endpoint بعنوان IPv4 صريح (أو المنفذ البديل عند التحديد)."""
     lines = []
     for raw_line in (profile_text or "").splitlines():
-        match = re.match(
-            r"^(\s*Endpoint\s*=\s*)(.+)$", raw_line, flags=re.IGNORECASE
-        )
+        match = _RE_ENDPOINT_LINE.match(raw_line)
         if match:
             target = (
                 endpoint_override
@@ -144,9 +156,7 @@ def pin_endpoint_ipv4(profile_text, endpoint_override=None):
 
 def with_socks_section(profile_text, endpoint_override=None):
     """ينقّي الملف إلى IPv4 فقط ويثبّت Endpoint على IPv4 ويضيف قسم [Socks5]."""
-    text = re.sub(
-        r"(?ms)^\[Socks5\]\s*.*?(?=^\[|\Z)", "", profile_text or ""
-    )
+    text = _RE_SOCKS_SECTION.sub("", profile_text or "")
     text = pin_endpoint_ipv4(
         strip_ipv6(text), endpoint_override=endpoint_override
     ).rstrip()
@@ -324,17 +334,25 @@ def ensure_services():
     state = {"proxy": False, "pot": False}
     if not warp_enabled():
         return state
+    def _run_starter(key, starter):
+        try:
+            return key, bool(starter())
+        except Exception as e:
+            print(
+                f"[WARP] تعذّر تشغيل {key}: {type(e).__name__}: {e}",
+                flush=True,
+            )
+            return key, False
+
     with _LOCK:
-        for key, starter in (
-            ("proxy", start_warp_proxy), ("pot", start_pot_server),
-        ):
-            try:
-                state[key] = bool(starter())
-            except Exception as e:
-                print(
-                    f"[WARP] تعذّر تشغيل {key}: {type(e).__name__}: {e}",
-                    flush=True,
-                )
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            futs = [
+                pool.submit(_run_starter, "proxy", start_warp_proxy),
+                pool.submit(_run_starter, "pot", start_pot_server),
+            ]
+            for fut in futs:
+                key, ok = fut.result()
+                state[key] = ok
     if state["proxy"] and not check_exit_ip():
         # إذا فشل النفق على المنفذ الافتراضي (2408)، نعيد التشغيل مرة واحدة
         # على منفذ Cloudflare WARP البديل (4500) قبل تعطيل البروكسي.
