@@ -51,6 +51,12 @@ warp_volume = modal.Volume.from_name(
     create_if_missing=True,
 )
 
+# تخزين مؤقت سريع لحالة مهام الويب المستقل (PWA) ونصوصها بين حاوية الويب والعامل.
+web_jobs_dict = modal.Dict.from_name(
+    os.environ.get("WEB_JOBS_DICT_NAME", "waqqad-web-jobs"),
+    create_if_missing=True,
+)
+
 
 def _secrets() -> list[modal.Secret]:
     """أسرار Modal المطلوبة. الاسم قابل للتغيير دون تعديل الكود."""
@@ -138,6 +144,14 @@ def web():
         redoc_url=None,
         openapi_url=None,
     )
+    import web_standalone
+
+    web_standalone.register_web_routes(
+        api,
+        web_jobs_dict,
+        lambda job_payload: process_job.spawn(job_payload),
+    )
+
     # Mount at root so all existing Flask routes and webhooks keep working.
     api.mount("/", WSGIMiddleware(flask_app))
     return api
@@ -198,7 +212,7 @@ def process_job(payload: dict[str, Any]) -> dict[str, Any]:
     kind = str(payload.get("kind") or "").strip()
 
     if not job_id or kind not in {
-        "upload", "bot", "url", "deepgram_finalize"
+        "upload", "web_upload", "bot", "url", "deepgram_finalize"
     }:
         raise ValueError(f"Invalid Modal job payload: {payload!r}")
 
@@ -213,7 +227,15 @@ def process_job(payload: dict[str, Any]) -> dict[str, Any]:
         warp_services.ensure_services()
 
     try:
-        if kind == "upload":
+        if kind == "web_upload":
+            import web_standalone
+            return web_standalone.run_web_upload_job(
+                waqqad,
+                payload,
+                web_jobs_dict,
+            )
+
+        elif kind == "upload":
             file_bytes = payload.pop("file_bytes", None)
             if not isinstance(file_bytes, (bytes, bytearray)):
                 raise ValueError("upload payload is missing file_bytes")
@@ -279,7 +301,8 @@ def process_job(payload: dict[str, Any]) -> dict[str, Any]:
             flush=True,
         )
         traceback.print_exc()
-        _mark_worker_failure(waqqad, job_id, exc)
+        if kind != "web_upload":
+            _mark_worker_failure(waqqad, job_id, exc)
         # إعادة الرفع تُظهر الفشل في Modal وتسمح للمراقبة بالتقاطه.
         raise
 
