@@ -5,8 +5,6 @@
 في ``modal.Dict`` (``waqqad-web-jobs``) بدل ربطها بحسابات تليجرام.
 """
 
-from __future__ import annotations
-
 import hmac
 import mimetypes
 import os
@@ -15,7 +13,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 import requests
 
@@ -40,7 +38,7 @@ def _dict_put(store: Any, job_id: str, data: dict[str, Any]) -> None:
     store[str(job_id)] = data
 
 
-def _dict_get(store: Any, job_id: str) -> dict[str, Any] | None:
+def _dict_get(store: Any, job_id: str) -> Optional[dict[str, Any]]:
     val = store.get(str(job_id))
     return dict(val) if isinstance(val, dict) else None
 
@@ -83,8 +81,9 @@ def register_web_routes(
     spawn_worker_fn: Callable[[dict[str, Any]], Any],
 ) -> None:
     """تسجيل مسارات الويب المستقل وCORS على تطبيق FastAPI في Modal."""
-    from fastapi import File, Form, Header, Query, Request, Response, UploadFile
+    from fastapi import Request, Response
     from fastapi.responses import JSONResponse
+    from starlette.concurrency import run_in_threadpool
 
     allowed_origins = set(_allowed_origins())
 
@@ -102,7 +101,11 @@ def register_web_routes(
             try:
                 resp = await call_next(request)
             except Exception as exc:
-                print(f"[WEB API ERROR] {request.url.path}: {type(exc).__name__}: {exc}", flush=True)
+                print(
+                    f"[WEB API ERROR] {request.url.path}: "
+                    f"{type(exc).__name__}: {exc}",
+                    flush=True,
+                )
                 resp = JSONResponse(
                     {"error": f"خطأ في الخادم: {type(exc).__name__}: {exc}"},
                     status_code=500,
@@ -119,19 +122,21 @@ def register_web_routes(
         return resp
 
     @api.post("/api/web/transcribe")
-    def web_transcribe(
-        file: UploadFile = File(...),
-        refine: str = Form("1"),
-    ):
-        original_name = (file.filename or "").strip()
+    async def web_transcribe(request: Request):
+        form = await request.form()
+        uploaded = form.get("file")
+        if uploaded is None or not hasattr(uploaded, "read"):
+            return JSONResponse({"error": "لم يُرفع ملف."}, status_code=400)
+
+        original_name = (getattr(uploaded, "filename", None) or "").strip()
         if not original_name:
             return JSONResponse({"error": "اسم الملف فارغ."}, status_code=400)
 
-        file_bytes = file.file.read()
+        file_bytes = await uploaded.read()
         if not file_bytes:
             return JSONResponse({"error": "الملف فارغ."}, status_code=400)
 
-        web_refine = _truthy(refine, default=True)
+        web_refine = _truthy(form.get("refine"), default=True)
         job_id = str(uuid.uuid4())
         web_token = secrets.token_urlsafe(24)
 
@@ -153,18 +158,22 @@ def register_web_routes(
             "processing_seconds": None,
             "refine_status": "pending" if web_refine else "disabled",
         }
-        _dict_put(web_jobs_dict, job_id, job_data)
+        await run_in_threadpool(_dict_put, web_jobs_dict, job_id, job_data)
 
         try:
-            spawn_worker_fn({
-                "job_id": job_id,
-                "kind": "web_upload",
-                "filename": original_name,
-                "file_bytes": file_bytes,
-                "web_refine": web_refine,
-            })
+            await run_in_threadpool(
+                spawn_worker_fn,
+                {
+                    "job_id": job_id,
+                    "kind": "web_upload",
+                    "filename": original_name,
+                    "file_bytes": file_bytes,
+                    "web_refine": web_refine,
+                },
+            )
         except Exception as exc:
-            _dict_update(
+            await run_in_threadpool(
+                _dict_update,
                 web_jobs_dict,
                 job_id,
                 status="failed",
@@ -191,16 +200,16 @@ def register_web_routes(
         )
 
     @api.get("/api/web/status/{job_id}")
-    def web_job_status(
-        job_id: str,
-        x_web_job_token: str | None = Header(default=None, alias="X-Web-Job-Token"),
-        token: str | None = Query(default=None),
-    ):
-        supplied = (x_web_job_token or token or "").strip()
+    async def web_job_status(job_id: str, request: Request):
+        supplied = (
+            request.headers.get("x-web-job-token")
+            or request.query_params.get("token")
+            or ""
+        ).strip()
         if not supplied:
             return JSONResponse({"error": "رمز المهمة مفقود."}, status_code=401)
 
-        job = _dict_get(web_jobs_dict, job_id)
+        job = await run_in_threadpool(_dict_get, web_jobs_dict, job_id)
         if not job or job.get("source") != "web_standalone":
             return JSONResponse({"error": "المهمة غير موجودة."}, status_code=404)
 
