@@ -99,7 +99,14 @@ def register_web_routes(
         if request.method == "OPTIONS":
             resp = Response(status_code=204)
         else:
-            resp = await call_next(request)
+            try:
+                resp = await call_next(request)
+            except Exception as exc:
+                print(f"[WEB API ERROR] {request.url.path}: {type(exc).__name__}: {exc}", flush=True)
+                resp = JSONResponse(
+                    {"error": f"خطأ في الخادم: {type(exc).__name__}: {exc}"},
+                    status_code=500,
+                )
 
         if origin_ok:
             resp.headers["Access-Control-Allow-Origin"] = origin
@@ -112,7 +119,7 @@ def register_web_routes(
         return resp
 
     @api.post("/api/web/transcribe")
-    async def web_transcribe(
+    def web_transcribe(
         file: UploadFile = File(...),
         refine: str = Form("1"),
     ):
@@ -120,7 +127,7 @@ def register_web_routes(
         if not original_name:
             return JSONResponse({"error": "اسم الملف فارغ."}, status_code=400)
 
-        file_bytes = await file.read()
+        file_bytes = file.file.read()
         if not file_bytes:
             return JSONResponse({"error": "الملف فارغ."}, status_code=400)
 
